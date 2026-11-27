@@ -1,13 +1,9 @@
 #include <android/log.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <jni.h>
 #include <link.h>
 #include <netdb.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/types.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -16,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <ctime>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -39,35 +34,20 @@ void log_message(int priority, const char *fmt, ...) {
 #define LOGW(...) log_message(ANDROID_LOG_WARN, __VA_ARGS__)
 #define LOGE(...) log_message(ANDROID_LOG_ERROR, __VA_ARGS__)
 
-// Single-pass native unlock strategy (v0.4.6):
+// Native unlock layer for Reeden >= 2.1.1-beta (arm64-v8a):
 //
-// 1) License publication (primary, UI-friendly):
-//    Scan Kwn's unique GZc.valid -> null/false fallback -> setter sequence and
-//    force the fallback value to Dart `true`. When Kwn runs, Fwn.field_27 is
-//    published through the app's own ChangeNotifier path.
-//
-// 2) Feature-gate scan (fallback, functional unlock):
-//    Scan stable AOT micro-sequences that test Fwn.field_27 bit4:
-//      ldur wN, [x?, #0x27]
-//      add  xN, xN, x28, lsl #32   ; decompress compressed pointer
-//      tbz / tbnz wN, #4, target   ; immediately after decompress
-//    TBZ  (jump if false/bit clear) -> unconditional B same target (premium)
-//    TBNZ (jump if true/bit set to free path) -> NOP (fall through premium)
-//
-// Why this shape: the field publication and gate cluster are stable across the
-// currently known 1.36.x / 1.37.x builds, while the license/checkLicense async
-// chain proved brittle under runtime return-shape changes.
+// 1) Network guard: hook libflutter.so's getaddrinfo GOT slot (in writable
+//    PT_LOAD segment so libflutter.so RX hash stays intact) to block license
+//    verification domains.
+// 2) Native integrity neutralization: patch libflutter_icu.so!rt_q to return 1
+//    before Dart FFI resolves it.
+// 3) License-status bypass: dynamically locate the unique Ed25519 token-check
+//    function in libapp.so (fail-closed if match count != 1) and branch past
+//    signature verification to its `valid` enum return.
 
 constexpr const char *kLibApp = "libapp.so";
 constexpr const char *kLibFlutter = "libflutter.so";
-constexpr const char *kMode = "single_pass_gate_scan";
-constexpr uint32_t kNop = 0xD503201Fu;
-constexpr uint32_t kDartFalseOffset = 0x30u;
-constexpr uint32_t kDartTrueOffset = 0x20u;
-constexpr uint32_t kField27Imm9 = 0x27u;
-constexpr uint32_t kGzcValidImm9 = 0x0Fu;
-// Sentinel for "no static-field slot found".
-constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+constexpr const char *kMode = "reeden_2_1_1_plus";
 
 struct ExecutableSegment {
     uint8_t *start;
@@ -86,43 +66,24 @@ struct Patch {
     uint32_t patched;
 };
 
-struct LicensePublishSite {
+struct LicenseStatusBypassSite {
     uint32_t *branch;
-    uint32_t *false_value;
+    uint32_t *valid_return;
     uintptr_t rva;
+    uintptr_t target_rva;
+    size_t return_count;
 };
-
-enum class GateKind : uint8_t {
-    kTbz = 0,
-    kTbnz = 1,
-};
-
-struct GateSite {
-    uint32_t *branch;
-    GateKind kind;
-    uintptr_t rva;
-    uint32_t slot;  // THR field-table byte offset of the anchoring static field.
-    bool supplemental;
-};
-
-std::mutex g_mu;
-std::atomic<bool> g_enabled{true};
-std::atomic<bool> g_installed{false};
-std::atomic<int> g_patch_count{0};
-std::atomic<int> g_gate_tbz{0};
-std::atomic<int> g_gate_tbnz{0};
-std::atomic<int> g_gate_supplemental{0};
-std::atomic<int> g_license_patches{0};
-void *g_libapp_base = nullptr;
-size_t g_libapp_size = 0;
-uintptr_t g_license_publish_rva = 0;
-std::vector<Patch> g_patches;
 
 using GetAddrInfoFn = int (*)(
     const char *node,
     const char *service,
     const struct addrinfo *hints,
     struct addrinfo **res);
+
+std::mutex g_mu;
+void *g_libapp_base = nullptr;
+size_t g_libapp_size = 0;
+std::vector<Patch> g_patches;
 
 std::atomic<bool> g_network_guard_enabled{true};
 std::atomic<bool> g_network_guard_installed{false};
@@ -131,11 +92,19 @@ std::atomic<int> g_network_guard_attempts{0};
 void **g_getaddrinfo_slot = nullptr;
 GetAddrInfoFn g_real_getaddrinfo = nullptr;
 
+std::atomic<bool> g_icu_rtq_neutralized{false};
+uint32_t *g_icu_rtq_addr = nullptr;
+uint32_t g_icu_rtq_orig[2]{0, 0};
+
+std::atomic<bool> g_license_status_bypass_installed{false};
+uintptr_t g_license_status_rva = 0;
+uintptr_t g_license_status_target_rva = 0;
+
 bool is_license_host(const char *node) {
     if (node == nullptr) {
         return false;
     }
-    return strcmp(node, "license.reeden.app") == 0 ||
+    return strcmp(node, "license.reeden.cn") == 0 ||
         strcmp(node, "license-cn.reeden.app") == 0;
 }
 
@@ -202,9 +171,6 @@ bool patch_pointer_slot(void **slot, void *replacement, void **original) {
         return false;
     }
     *slot = replacement;
-    // Keep the GOT page writable after patching. Some Android builds co-locate
-    // mutable runtime data with GOT/RELRO pages; restoring read-only here can
-    // break those builds even though this target currently uses BIND_NOW.
     if (mprotect(reinterpret_cast<void *>(start), page, PROT_READ | PROT_WRITE) != 0) {
         LOGW("network guard mprotect restore failed slot=%p errno=%d", slot, errno);
     }
@@ -433,642 +399,215 @@ bool patch_instruction(uint32_t *addr, uint32_t patched) {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// ARM64 instruction predicates
-// ---------------------------------------------------------------------------
-
 bool is_ldur_w_imm(uint32_t insn, uint32_t imm9) {
     return ((insn >> 21) & 0x7FFu) == 0x5C2u &&
         ((insn >> 12) & 0x1FFu) == imm9 &&
         ((insn >> 10) & 0x3u) == 0;
 }
 
-bool is_decompress_with_x28(uint32_t insn, uint32_t value_reg) {
-    // add xN, xN, x28, lsl #32
-    return ((insn >> 24) & 0xFFu) == 0x8Bu &&
-        ((insn >> 22) & 0x3u) == 0 &&
-        ((insn >> 16) & 0x1Fu) == 28u &&
-        ((insn >> 10) & 0x3Fu) == 32u &&
-        ((insn >> 5) & 0x1Fu) == value_reg &&
-        (insn & 0x1Fu) == value_reg;
-}
-
-bool is_cmp_w_reg_w22(uint32_t insn, uint32_t value_reg) {
-    return ((insn >> 21) & 0x7FFu) == 0x358u &&
-        ((insn >> 16) & 0x1Fu) == 22u &&
-        ((insn >> 10) & 0x3Fu) == 0 &&
-        ((insn >> 5) & 0x1Fu) == value_reg &&
-        (insn & 0x1Fu) == 31u;
-}
-
-bool is_b_ne_skip_one(uint32_t insn) {
-    return ((insn >> 24) & 0xFFu) == 0x54u &&
-        ((insn >> 5) & 0x7FFFFu) == 2u &&
-        (insn & 0x1Fu) == 1u;
-}
-
-bool is_add_x_reg_x22_imm(uint32_t insn, uint32_t value_reg, uint32_t imm12) {
-    return ((insn >> 23) & 0x1FFu) == 0x122u &&
-        ((insn >> 22) & 0x1u) == 0 &&
-        ((insn >> 10) & 0xFFFu) == imm12 &&
-        ((insn >> 5) & 0x1Fu) == 22u &&
-        (insn & 0x1Fu) == value_reg;
-}
-
 bool is_bl(uint32_t insn) {
     return ((insn >> 26) & 0x3Fu) == 0x25u;
 }
 
-bool is_ldur_x_from_fp(uint32_t insn, uint32_t value_reg) {
-    return ((insn >> 21) & 0x7FFu) == 0x7C2u &&
-        ((insn >> 5) & 0x1Fu) == 29u &&
-        (insn & 0x1Fu) == value_reg;
+bool is_add_x0_pp(uint32_t insn) {
+    // ADD x0, x27, #imm12 (, lsl #12)
+    return (insn & 0xFF8003FFu) == 0x91000360u;
 }
 
-bool is_cmp_w_regs(uint32_t insn, uint32_t left_reg, uint32_t right_reg) {
-    return ((insn >> 21) & 0x7FFu) == 0x358u &&
-        ((insn >> 16) & 0x1Fu) == right_reg &&
-        ((insn >> 10) & 0x3Fu) == 0 &&
-        ((insn >> 5) & 0x1Fu) == left_reg &&
-        (insn & 0x1Fu) == 31u;
+bool is_ldr_x0_x0_imm(uint32_t insn) {
+    // LDR x0, [x0, #imm]
+    return ((insn >> 22) & 0x3FFu) == 0x3E5u && (insn & 0x3FFu) == 0u;
 }
 
-uintptr_t pc_relative_target(uint32_t *addr, uint32_t encoded, uint32_t mask) {
-    int64_t immediate = static_cast<int64_t>(encoded & mask);
-    const int64_t sign_bit = static_cast<int64_t>(mask + 1u) >> 1;
-    if ((immediate & sign_bit) != 0) {
-        immediate -= static_cast<int64_t>(mask) + 1;
-    }
-    return reinterpret_cast<uintptr_t>(addr) + immediate * sizeof(uint32_t);
+bool is_ldr_x0_pp_imm(uint32_t insn) {
+    // LDR x0, [x27, #imm]
+    return ((insn >> 22) & 0x3FFu) == 0x3E5u && (insn & 0x3FFu) == (27u << 5);
 }
 
-bool is_b_cond_to(
-    uint32_t *addr, uint32_t insn, uint32_t condition, uint32_t *target) {
-    if ((insn & 0xFF000010u) != 0x54000000u ||
-        (insn & 0xFu) != condition) {
-        return false;
-    }
-    const uint32_t imm19 = (insn >> 5) & 0x7FFFFu;
-    return pc_relative_target(addr, imm19, 0x7FFFFu) ==
-        reinterpret_cast<uintptr_t>(target);
+bool is_dart_ret_epilogue(const uint32_t *insns) {
+    // mov x15, x29; ldp x29, x30, [x15], #0x10; ret
+    return insns[0] == 0xAA1D03EFu &&
+        insns[1] == 0xA8C179FDu &&
+        insns[2] == 0xD65F03C0u;
 }
 
-bool is_b_to(uint32_t *addr, uint32_t insn, uint32_t **target) {
-    if (((insn >> 26) & 0x3Fu) != 0x05u) {
-        return false;
-    }
-    *target = reinterpret_cast<uint32_t *>(
-        pc_relative_target(addr, insn & 0x03FFFFFFu, 0x03FFFFFFu));
-    return true;
-}
-
-bool is_bl_to(uint32_t *addr, uint32_t insn, uint32_t **target) {
-    if (!is_bl(insn)) {
-        return false;
-    }
-    *target = reinterpret_cast<uint32_t *>(
-        pc_relative_target(addr, insn & 0x03FFFFFFu, 0x03FFFFFFu));
-    return true;
-}
-
-bool is_ldr_x0_thr_field_table(uint32_t insn) {
-    // ldr x0, [x26, #0x78]
-    return insn == 0xF9403F40u;
-}
-
-// ldr x?, [x26, #0x78] : load THR::field_table_values into any destination reg.
-// (x26 == THR in Dart AOT). This anchors every InitLateStaticField prologue.
-bool is_ldr_thr_field_table_any(uint32_t insn) {
-    // LDR (immediate, 64-bit, unsigned offset): size=11 V=0 opc=01 -> 0b1111100101
-    // Rn must be x26, imm12 == 0x78/8 == 0xf.
-    return ((insn >> 22) & 0x3FFu) == 0x3E5u &&
-        ((insn >> 10) & 0xFFFu) == 0x0Fu &&
-        ((insn >> 5) & 0x1Fu) == 26u;
-}
-
-// LDR (immediate, 64-bit, unsigned offset). Returns byte offset (imm12 * 8),
-// or kNoSlot if the instruction is not this form.
-uint32_t ldr_x_unsigned_byte_offset(uint32_t insn) {
-    if (((insn >> 22) & 0x3FFu) != 0x3E5u) {
-        return kNoSlot;
-    }
-    return ((insn >> 10) & 0xFFFu) * 8u;
-}
-
-uint32_t tbz_tbnz_bit_index(uint32_t insn) {
-    // bit number = {b5=insn[31], b40=insn[23:19]}
-    return ((insn >> 19) & 0x1Fu) | (((insn >> 31) & 0x1u) << 5);
-}
-
-bool is_tbz_bit4(uint32_t insn, uint32_t reg) {
-    // TBZ: op=0x36, bit=4, Rt=reg
-    return ((insn >> 24) & 0x7Fu) == 0x36u &&
-        tbz_tbnz_bit_index(insn) == 4u &&
-        (insn & 0x1Fu) == reg;
-}
-
-bool is_tbnz_bit4(uint32_t insn, uint32_t reg) {
-    // TBNZ: op=0x37, bit=4, Rt=reg
-    return ((insn >> 24) & 0x7Fu) == 0x37u &&
-        tbz_tbnz_bit_index(insn) == 4u &&
-        (insn & 0x1Fu) == reg;
-}
-
-bool decode_gate_kind(uint32_t insn, uint32_t reg, GateKind *kind) {
-    if (is_tbz_bit4(insn, reg)) {
-        *kind = GateKind::kTbz;
+bool match_pp_return(const uint32_t *insns, size_t remaining, size_t *length_out) {
+    if (remaining >= 5 &&
+        is_add_x0_pp(insns[0]) &&
+        is_ldr_x0_x0_imm(insns[1]) &&
+        is_dart_ret_epilogue(&insns[2])) {
+        *length_out = 5;
         return true;
     }
-    if (is_tbnz_bit4(insn, reg)) {
-        *kind = GateKind::kTbnz;
+    if (remaining >= 4 &&
+        is_ldr_x0_pp_imm(insns[0]) &&
+        is_dart_ret_epilogue(&insns[1])) {
+        *length_out = 4;
         return true;
     }
     return false;
 }
 
-uint32_t replace_add_imm12(uint32_t insn, uint32_t imm12) {
-    return (insn & ~(0xFFFu << 10)) | ((imm12 & 0xFFFu) << 10);
-}
-
-// TBZ imm14 -> unconditional B with same PC-relative target (instruction units).
-bool tbz_to_unconditional_b(uint32_t insn, uint32_t *out_b) {
-    if (((insn >> 24) & 0x7Fu) != 0x36u || tbz_tbnz_bit_index(insn) != 4u) {
+bool encode_unconditional_b(const uint32_t *from, const uint32_t *to, uint32_t *out_b) {
+    const int64_t delta = to - from;
+    if (delta < -(1 << 25) || delta >= (1 << 25)) {
         return false;
     }
-    int32_t imm14 = static_cast<int32_t>((insn >> 5) & 0x3FFFu);
-    if (imm14 & 0x2000) {
-        imm14 |= ~0x3FFF;
-    }
-    if (imm14 < -(1 << 25) || imm14 >= (1 << 25)) {
-        return false;
-    }
-    *out_b = 0x14000000u | (static_cast<uint32_t>(imm14) & 0x03FFFFFFu);
+    *out_b = 0x14000000u | (static_cast<uint32_t>(delta) & 0x03FFFFFFu);
     return true;
 }
 
-bool segment_contains(
-    const ExecutableSegment &segment, const uint32_t *addr, size_t count);
-
-// ---------------------------------------------------------------------------
-// License publication scanner (unique Kwn micro-sequence)
-// ---------------------------------------------------------------------------
-//
-//   ldur wN, [xM, #0xf]       ; GZc.valid
-//   add  xN, xN, x28, lsl #32
-//   cmp  wN, w22              ; null?
-//   b.ne setter               ; non-null -> use value
-//   add  xN, x22, #0x30       ; null -> Dart false
-//   bl   setter
-//   ldr  x0, [x26, #0x78]     ; next THR field-table access (anchors the site)
-
-std::vector<LicensePublishSite> scan_license_publish_sites(const ImageInfo &image) {
-    std::vector<LicensePublishSite> sites;
-
+std::vector<LicenseStatusBypassSite> scan_license_status_sites(const ImageInfo &image) {
+    std::vector<LicenseStatusBypassSite> sites;
     for (const ExecutableSegment &segment : image.executable_segments) {
-        for (size_t offset = 0; offset + 28 <= segment.size; offset += sizeof(uint32_t)) {
-            auto *instructions =
-                reinterpret_cast<uint32_t *>(segment.start + offset);
-            const uint32_t value_reg = instructions[0] & 0x1Fu;
-
-            if (!is_ldur_w_imm(instructions[0], kGzcValidImm9) ||
-                !is_decompress_with_x28(instructions[1], value_reg) ||
-                !is_cmp_w_reg_w22(instructions[2], value_reg) ||
-                !is_b_ne_skip_one(instructions[3]) ||
-                !is_add_x_reg_x22_imm(
-                    instructions[4], value_reg, kDartFalseOffset) ||
-                !is_bl(instructions[5]) ||
-                !is_ldr_x0_thr_field_table(instructions[6])) {
-                continue;
-            }
-
-            const uintptr_t rva =
-                reinterpret_cast<uintptr_t>(instructions) -
-                reinterpret_cast<uintptr_t>(image.base);
-            sites.push_back(
-                LicensePublishSite{&instructions[3], &instructions[4], rva});
-        }
-    }
-    return sites;
-}
-
-// ---------------------------------------------------------------------------
-// Feature-gate scanner (cross-version, slot-anchored)
-// ---------------------------------------------------------------------------
-//
-// Every real premium gate tests CZc.Fwn.field_27, and Fwn is a `static late`
-// field always reached through the identical InitLateStaticField prologue:
-//
-//   ldr  x?, [x26, #0x78]     ; THR::field_table_values
-//   ldr  x?, [x?,  #SLOT]     ; <- CZc.Fwn lives in one specific slot
-//   ...  InitLateStaticFieldStub ...
-//   ldur wN, [x?, #0x27]      ; Fwn.field_27
-//   add  xN, xN, x28, lsl #32 ; decompress
-//   tbz / tbnz wN, #4, ...    ; premium branch
-//
-// The bare `ldur#0x27 + decompress + tbz/tbnz#4` shape is NOT unique — offset
-// 0x27 / bit 4 is a generic Dart bool layout, so patching all matches (357 on
-// 1.36.1) corrupts unrelated logic and breaks core screens. Instead we tag each
-// candidate with the field-table SLOT loaded in its InitLateStaticField prologue
-// (scanning back a bounded window), then patch ONLY the dominant slot's cluster.
-//
-// Offline against 1.36.1: dominant slot = 0x5268, 90 adjacent gates, ZERO false
-// positives. Seven more gates use delayed or derived control flow; they are picked
-// up by the supplemental structural scanner below. The slot is still discovered
-// at runtime, so neither scanner depends on a hardcoded RVA or field-table slot.
-
-constexpr size_t kSlotBackWindow = 20;  // instructions to scan back for prologue
-
-uint32_t find_anchor_slot(
-    const ExecutableSegment &segment, uint32_t *ldur_addr) {
-    // Walk back from the ldur, looking for `ldr x?,[x26,#0x78]` immediately
-    // followed by `ldr x?,[x?,#SLOT]`. Return SLOT byte offset, else kNoSlot.
-    for (size_t back = 1; back <= kSlotBackWindow; ++back) {
-        uint32_t *at = ldur_addr - back;
-        if (reinterpret_cast<uint8_t *>(at) < segment.start) {
-            break;
-        }
-        if (!is_ldr_thr_field_table_any(*at)) {
+        const size_t total_insns = segment.size / sizeof(uint32_t);
+        if (total_insns < 120) {
             continue;
         }
-        // Next instruction should load the static field's cell from a slot.
-        const uint32_t slot = ldr_x_unsigned_byte_offset(*(at + 1));
-        if (slot != kNoSlot) {
-            return slot;
-        }
-    }
-    return kNoSlot;
-}
-
-std::vector<GateSite> scan_feature_gates(const ImageInfo &image) {
-    std::vector<GateSite> sites;
-
-    for (const ExecutableSegment &segment : image.executable_segments) {
-        if (segment.size < 12) {
-            continue;
-        }
-        const size_t limit = segment.size - 12;
-        for (size_t offset = 0; offset <= limit; offset += sizeof(uint32_t)) {
-            auto *instructions =
-                reinterpret_cast<uint32_t *>(segment.start + offset);
-            const uint32_t value_reg = instructions[0] & 0x1Fu;
-
-            if (!is_ldur_w_imm(instructions[0], kField27Imm9) ||
-                !is_decompress_with_x28(instructions[1], value_reg)) {
+        auto *words = reinterpret_cast<uint32_t *>(segment.start);
+        for (size_t i = 0; i + 120 <= total_insns; ++i) {
+            if (words[i] != 0x6B16003Fu ||        // cmp w1, w22
+                words[i + 1] != 0x54000060u ||    // b.eq +0x0c
+                !is_ldur_w_imm(words[i + 2], 7u) ||
+                ((words[i + 2] >> 5) & 0x1Fu) != 1u) {
                 continue;
             }
-
-            GateKind kind;
-            if (!decode_gate_kind(instructions[2], value_reg, &kind)) {
+            size_t missing_len = 0;
+            if (!match_pp_return(&words[i + 4], total_insns - (i + 4), &missing_len)) {
                 continue;
             }
-
-            const uint32_t slot = find_anchor_slot(segment, &instructions[0]);
-            const uintptr_t rva =
-                reinterpret_cast<uintptr_t>(&instructions[2]) -
-                reinterpret_cast<uintptr_t>(image.base);
-            sites.push_back(
-                GateSite{&instructions[2], kind, rva, slot, false});
-        }
-    }
-    return sites;
-}
-
-// Pick the field-table slot that anchors the most gates (excluding kNoSlot).
-// That cluster is the CZc.Fwn premium-gate family.
-uint32_t dominant_gate_slot(const std::vector<GateSite> &gates) {
-    // Small linear tally: slot counts. Gate counts are in the low hundreds.
-    std::vector<std::pair<uint32_t, int>> counts;
-    for (const GateSite &gate : gates) {
-        if (gate.slot == kNoSlot) {
-            continue;
-        }
-        bool found = false;
-        for (auto &entry : counts) {
-            if (entry.first == gate.slot) {
-                ++entry.second;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            counts.emplace_back(gate.slot, 1);
-        }
-    }
-    uint32_t best_slot = kNoSlot;
-    int best_count = 0;
-    for (const auto &entry : counts) {
-        if (entry.second > best_count) {
-            best_count = entry.second;
-            best_slot = entry.first;
-        }
-    }
-    return best_slot;
-}
-
-bool segment_contains(
-    const ExecutableSegment &segment, const uint32_t *addr, size_t count) {
-    const uintptr_t start = reinterpret_cast<uintptr_t>(segment.start);
-    const uintptr_t end = start + segment.size;
-    const uintptr_t at = reinterpret_cast<uintptr_t>(addr);
-    return at >= start && at <= end && count <= (end - at) / sizeof(uint32_t);
-}
-
-void append_supplemental_gate(
-    std::vector<GateSite> *sites,
-    uint32_t *branch,
-    GateKind kind,
-    uint32_t slot,
-    const ImageInfo &image) {
-    for (const GateSite &site : *sites) {
-        if (site.branch == branch) {
-            return;
-        }
-    }
-    const uintptr_t rva =
-        reinterpret_cast<uintptr_t>(branch) -
-        reinterpret_cast<uintptr_t>(image.base);
-    sites->push_back(GateSite{branch, kind, rva, slot, true});
-}
-
-// Some AOT gates are not the adjacent three-instruction micro-sequence:
-//
-//  * switch-like code carries the Fwn boolean across a short control-flow block;
-//  * helper calls combine Fwn with another value and branch on the result;
-//  * one helper receives the Fwn boolean as an argument and tests it at entry.
-//
-// These structural signatures are intentionally strict. Each begins at an
-// `ldur field_27 + decompress` pair anchored to the already-discovered dominant
-// slot, and all control-flow targets/registers are verified before a gate is
-// accepted. On 1.36.1 this contributes seven gates (97 total) with no RVAs.
-std::vector<GateSite> scan_supplemental_feature_gates(
-    const ImageInfo &image, uint32_t dominant_slot) {
-    std::vector<GateSite> sites;
-
-    for (const ExecutableSegment &segment : image.executable_segments) {
-        for (size_t offset = 0; offset + 8 <= segment.size;
-             offset += sizeof(uint32_t)) {
-            auto *instructions =
-                reinterpret_cast<uint32_t *>(segment.start + offset);
-            const uint32_t value_reg = instructions[0] & 0x1Fu;
-            if (!is_ldur_w_imm(instructions[0], kField27Imm9) ||
-                !is_decompress_with_x28(instructions[1], value_reg) ||
-                find_anchor_slot(segment, instructions) != dominant_slot) {
+            const uint32_t reg = words[i + 2] & 0x1Fu;
+            const uint32_t cbnz_imm19 = static_cast<uint32_t>(1 + missing_len);
+            if (words[i + 3] != (0x35000000u | (cbnz_imm19 << 5) | reg)) {
                 continue;
             }
-
-            GateKind kind;
-
-            // Delayed test: two conditional arms preserve the Fwn register and
-            // converge at the bit test; the other arms bypass it.
-            if (segment_contains(segment, instructions, 18)) {
-                uint32_t *first_bypass = nullptr;
-                uint32_t *second_bypass = nullptr;
-                if (is_b_cond_to(
-                        &instructions[6], instructions[6], 1u,
-                        &instructions[10]) &&
-                    is_b_to(
-                        &instructions[9], instructions[9], &first_bypass) &&
-                    is_b_cond_to(
-                        &instructions[13], instructions[13], 1u,
-                        &instructions[17]) &&
-                    is_b_to(
-                        &instructions[16], instructions[16], &second_bypass) &&
-                    first_bypass == second_bypass &&
-                    first_bypass > &instructions[17] &&
-                    decode_gate_kind(instructions[17], value_reg, &kind)) {
-                    append_supplemental_gate(
-                        &sites, &instructions[17], kind, dominant_slot, image);
+            const size_t bl_idx = i + 4 + missing_len;
+            if (bl_idx >= total_insns || !is_bl(words[bl_idx])) {
+                continue;
+            }
+            const size_t scan_end =
+                (i + 140 < total_insns) ? (i + 140) : total_insns;
+            std::vector<size_t> rets;
+            bool has_sdiv = false;
+            for (size_t j = bl_idx + 1; j < scan_end; ++j) {
+                if ((words[j] & 0xFFE0FC00u) == 0x9AC00C00u) {
+                    has_sdiv = true;
+                }
+                size_t ret_len = 0;
+                if (match_pp_return(&words[j], scan_end - j, &ret_len)) {
+                    rets.push_back(j);
+                    j += ret_len - 1;
                 }
             }
-
-            // Fwn is passed to a local boolean helper together with two values;
-            // the following branch consumes that helper's result in w0.
-            if (segment_contains(segment, instructions, 6) &&
-                is_ldur_x_from_fp(instructions[2], 1u) &&
-                is_ldur_x_from_fp(instructions[3], 2u) &&
-                is_bl(instructions[4]) &&
-                decode_gate_kind(instructions[5], 0u, &kind)) {
-                append_supplemental_gate(
-                    &sites, &instructions[5], kind, dominant_slot, image);
-            }
-
-            // A true Fwn value skips a secondary helper; the false path tests
-            // its result. Both paths converge immediately after this gate.
-            if (segment_contains(segment, instructions, 18)) {
-                const uint32_t true_reg = instructions[2] & 0x1Fu;
-                if (is_add_x_reg_x22_imm(
-                        instructions[2], true_reg, kDartTrueOffset) &&
-                    is_cmp_w_regs(instructions[3], value_reg, true_reg) &&
-                    is_b_cond_to(
-                        &instructions[4], instructions[4], 0u,
-                        &instructions[17]) &&
-                    is_bl(instructions[15]) &&
-                    decode_gate_kind(instructions[16], 0u, &kind)) {
-                    append_supplemental_gate(
-                        &sites, &instructions[16], kind, dominant_slot, image);
-                }
-            }
-
-            // The Fwn value is the x2 argument to a nearby leaf helper. Patch
-            // the helper's x2 test, not the adjacent x5 test from the old
-            // hardcoded table.
-            if (segment_contains(segment, instructions, 7) &&
-                is_ldur_x_from_fp(instructions[2], 1u) &&
-                is_ldur_x_from_fp(instructions[3], 3u) &&
-                is_ldur_x_from_fp(instructions[4], 5u) &&
-                is_ldur_x_from_fp(instructions[5], 6u)) {
-                uint32_t *callee = nullptr;
-                if (is_bl_to(&instructions[6], instructions[6], &callee) &&
-                    segment_contains(segment, callee, 2) &&
-                    decode_gate_kind(callee[0], 5u, &kind) &&
-                    decode_gate_kind(callee[1], value_reg, &kind)) {
-                    append_supplemental_gate(
-                        &sites, &callee[1], kind, dominant_slot, image);
-                }
+            if (rets.size() >= 5 && has_sdiv) {
+                uint32_t *branch = &words[bl_idx];
+                uint32_t *target = &words[rets.back()];
+                const uintptr_t base_addr = reinterpret_cast<uintptr_t>(image.base);
+                sites.push_back(LicenseStatusBypassSite{
+                    branch,
+                    target,
+                    reinterpret_cast<uintptr_t>(branch) - base_addr,
+                    reinterpret_cast<uintptr_t>(target) - base_addr,
+                    rets.size(),
+                });
             }
         }
     }
     return sites;
 }
 
-int apply_license_publish_patches(const LicensePublishSite &site) {
-    const uint32_t true_value =
-        replace_add_imm12(*site.false_value, kDartTrueOffset);
-
-    if (!patch_instruction(site.branch, kNop)) {
+int neutralize_icu_rtq_locked(const char *library_path) {
+    if (g_icu_rtq_neutralized.load()) {
+        return 0;
+    }
+    const char *target = (library_path != nullptr && library_path[0] != '\0')
+        ? library_path
+        : "libflutter_icu.so";
+    void *handle = dlopen(target, RTLD_NOW);
+    if (handle == nullptr && target != library_path) {
+        LOGW("icu rt_q dlopen failed path=%s err=%s", target, dlerror());
+        return -1;
+    }
+    if (handle == nullptr) {
+        handle = dlopen("libflutter_icu.so", RTLD_NOW);
+    }
+    if (handle == nullptr) {
+        LOGW("icu rt_q dlopen failed path=%s err=%s", target, dlerror());
+        return -1;
+    }
+    void *sym = dlsym(handle, "rt_q");
+    if (sym == nullptr) {
+        LOGW("icu rt_q symbol not found");
+        return -2;
+    }
+    auto *code = reinterpret_cast<uint32_t *>(sym);
+    constexpr uint32_t kMovW0One = 0x52800020u;
+    constexpr uint32_t kRet = 0xD65F03C0u;
+    if (code[0] == kMovW0One && code[1] == kRet) {
+        g_icu_rtq_addr = code;
+        g_icu_rtq_neutralized.store(true);
+        return 0;
+    }
+    if (!set_page_permissions(code, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+        return -3;
+    }
+    g_icu_rtq_orig[0] = code[0];
+    g_icu_rtq_orig[1] = code[1];
+    code[0] = kMovW0One;
+    code[1] = kRet;
+    __builtin___clear_cache(
+        reinterpret_cast<char *>(code),
+        reinterpret_cast<char *>(code) + 8);
+    set_page_permissions(code, 8, PROT_READ | PROT_EXEC);
+    if (code[0] != kMovW0One || code[1] != kRet) {
+        LOGE("icu rt_q patch readback failed addr=%p", code);
         return -4;
     }
-    if (!patch_instruction(site.false_value, true_value)) {
-        // Roll back the first write on failure.
-        if (!g_patches.empty()) {
-            const Patch first = g_patches.back();
-            if (set_page_permissions(
-                    first.addr,
-                    sizeof(*first.addr),
-                    PROT_READ | PROT_WRITE | PROT_EXEC)) {
-                *first.addr = first.original;
-                __builtin___clear_cache(
-                    reinterpret_cast<char *>(first.addr),
-                    reinterpret_cast<char *>(first.addr) + sizeof(*first.addr));
-                set_page_permissions(
-                    first.addr, sizeof(*first.addr), PROT_READ | PROT_EXEC);
-            }
-            g_patches.pop_back();
-        }
-        return -5;
-    }
-    g_license_publish_rva = site.rva;
-    g_license_patches.store(2);
-    LOGI(
-        "license publisher forced true rva=0x%zx patches=2",
-        static_cast<size_t>(site.rva));
+    g_icu_rtq_addr = code;
+    g_icu_rtq_neutralized.store(true);
+    LOGI("icu rt_q neutralized addr=%p orig=0x%08x,0x%08x", code, g_icu_rtq_orig[0], g_icu_rtq_orig[1]);
     return 0;
 }
 
-// Patch only gates anchored on `dominant_slot` (the CZc.Fwn cluster). Gates on
-// other slots / kNoSlot are unrelated bool checks and MUST be left alone, or the
-// app's core screens break.
-int apply_gate_patches(
-    const std::vector<GateSite> &gates, uint32_t dominant_slot) {
-    int tbz_ok = 0;
-    int tbnz_ok = 0;
-    int supplemental_ok = 0;
-    int fail = 0;
-    int skipped = 0;
-
-    for (const GateSite &gate : gates) {
-        if (gate.slot != dominant_slot) {
-            ++skipped;
-            continue;
-        }
-        if (gate.kind == GateKind::kTbz) {
-            uint32_t patched = 0;
-            if (!tbz_to_unconditional_b(*gate.branch, &patched)) {
-                ++fail;
-                continue;
-            }
-            if (patch_instruction(gate.branch, patched)) {
-                ++tbz_ok;
-                if (gate.supplemental) {
-                    ++supplemental_ok;
-                }
-            } else {
-                ++fail;
-            }
-        } else {
-            if (patch_instruction(gate.branch, kNop)) {
-                ++tbnz_ok;
-                if (gate.supplemental) {
-                    ++supplemental_ok;
-                }
-            } else {
-                ++fail;
-            }
-        }
-    }
-
-    g_gate_tbz.store(tbz_ok);
-    g_gate_tbnz.store(tbnz_ok);
-    g_gate_supplemental.store(supplemental_ok);
-    LOGI(
-        "feature gates patched tbz=%d tbnz=%d supplemental=%d failed=%d skipped=%d "
-        "candidates=%zu dominant_slot=0x%x",
-        tbz_ok,
-        tbnz_ok,
-        supplemental_ok,
-        fail,
-        skipped,
-        gates.size(),
-        dominant_slot);
-    return tbz_ok + tbnz_ok;
-}
-
-int do_install_locked() {
-    if (g_installed.load()) {
+int install_license_status_bypass_locked() {
+    if (g_license_status_bypass_installed.load()) {
         return 0;
     }
-
     ImageInfo image;
     if (!find_libapp(&image)) {
-        LOGW("libapp.so not loaded yet");
+        LOGW("license status bypass: libapp.so not loaded yet");
         return -1;
     }
-
     g_libapp_base = image.base;
     g_libapp_size = image.image_size;
-    LOGI(
-        "libapp base=%p size=0x%zx executableSegments=%zu mode=%s",
-        image.base,
-        image.image_size,
-        image.executable_segments.size(),
-        kMode);
 
-    // --- Phase 1: license publication (best-effort unique hit) ---
-    const std::vector<LicensePublishSite> license_sites =
-        scan_license_publish_sites(image);
-    int license_rc = 0;
-    if (license_sites.empty()) {
-        LOGW("license publish pattern not found; continuing with gate scan only");
-        license_rc = 1;
-    } else if (license_sites.size() != 1) {
-        LOGW(
-            "license publish pattern ambiguous matches=%zu; skipping license patches",
-            license_sites.size());
-        for (const LicensePublishSite &site : license_sites) {
-            LOGW("license candidate rva=0x%zx", static_cast<size_t>(site.rva));
-        }
-        license_rc = 2;
-    } else {
-        const int rc = apply_license_publish_patches(license_sites.front());
-        if (rc != 0) {
-            LOGE("license publish patch failed code=%d", rc);
-            license_rc = rc;
-        }
+    const std::vector<LicenseStatusBypassSite> sites = scan_license_status_sites(image);
+    if (sites.size() != 1) {
+        LOGE("license status bypass scan failed matches=%zu (fail-closed)", sites.size());
+        return sites.empty() ? -2 : -3;
     }
-
-    // --- Phase 2: feature-gate pattern scan (functional unlock) ---
-    std::vector<GateSite> gates = scan_feature_gates(image);
-    const uint32_t dominant_slot = dominant_gate_slot(gates);
-    if (gates.empty() || dominant_slot == kNoSlot) {
+    const LicenseStatusBypassSite &site = sites.front();
+    uint32_t patched = 0;
+    if (!encode_unconditional_b(site.branch, site.valid_return, &patched)) {
         LOGE(
-            "feature gate cluster not found (gates=%zu dominant=0x%x)",
-            gates.size(),
-            dominant_slot);
-        if (g_patches.empty()) {
-            return -6;
-        }
-        // License patches alone may still help if Kwn runs later.
-        g_patch_count.store(static_cast<int>(g_patches.size()));
-        g_installed.store(true);
-        return 3;
+            "license status bypass branch out of range rva=0x%zx -> 0x%zx",
+            static_cast<size_t>(site.rva),
+            static_cast<size_t>(site.target_rva));
+        return -4;
     }
-
-    const std::vector<GateSite> supplemental =
-        scan_supplemental_feature_gates(image, dominant_slot);
-    gates.insert(gates.end(), supplemental.begin(), supplemental.end());
-    LOGI(
-        "feature gate scan direct_candidates=%zu supplemental=%zu",
-        gates.size() - supplemental.size(),
-        supplemental.size());
-
-    const int gate_ok = apply_gate_patches(gates, dominant_slot);
-    if (gate_ok == 0 && g_patches.empty()) {
-        LOGE("no patches applied");
-        return -7;
+    if (!patch_instruction(site.branch, patched)) {
+        return -5;
     }
-
-    g_patch_count.store(static_cast<int>(g_patches.size()));
-    g_installed.store(true);
+    g_license_status_rva = site.rva;
+    g_license_status_target_rva = site.target_rva;
+    g_license_status_bypass_installed.store(true);
     LOGI(
-        "install done mode=%s total_patches=%d license_rc=%d "
-        "gates=%d license_site=0x%zx",
-        kMode,
-        g_patch_count.load(),
-        license_rc,
-        gate_ok,
-        static_cast<size_t>(g_license_publish_rva));
-    // 0 = full success. 1 = functional fallback success with a soft miss.
-    return (license_rc == 0 && gate_ok > 0) ? 0 : 1;
+        "license status bypass installed rva=0x%zx -> 0x%zx insn=0x%08x rets=%zu",
+        static_cast<size_t>(site.rva),
+        static_cast<size_t>(site.target_rva),
+        patched,
+        site.return_count);
+    return 0;
 }
 
 void do_uninstall_locked() {
@@ -1087,25 +626,37 @@ void do_uninstall_locked() {
         set_page_permissions(patch.addr, sizeof(*patch.addr), PROT_READ | PROT_EXEC);
     }
     g_patches.clear();
-    g_patch_count.store(0);
-    g_gate_tbz.store(0);
-    g_gate_tbnz.store(0);
-    g_gate_supplemental.store(0);
-    g_license_patches.store(0);
-    g_license_publish_rva = 0;
-    g_installed.store(false);
+    g_license_status_rva = 0;
+    g_license_status_target_rva = 0;
+    g_license_status_bypass_installed.store(false);
+    if (g_icu_rtq_neutralized.load() && g_icu_rtq_addr != nullptr &&
+        set_page_permissions(g_icu_rtq_addr, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+        g_icu_rtq_addr[0] = g_icu_rtq_orig[0];
+        g_icu_rtq_addr[1] = g_icu_rtq_orig[1];
+        __builtin___clear_cache(
+            reinterpret_cast<char *>(g_icu_rtq_addr),
+            reinterpret_cast<char *>(g_icu_rtq_addr) + 8);
+        set_page_permissions(g_icu_rtq_addr, 8, PROT_READ | PROT_EXEC);
+        g_icu_rtq_neutralized.store(false);
+    }
     LOGI("uninstalled and restored patches");
 }
 
 }  // namespace
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeInstall(
+Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeInstallLicenseStatusBypass(
     JNIEnv *,
     jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
-    g_enabled.store(true);
-    return do_install_locked();
+    return install_license_status_bypass_locked();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeIsLicenseStatusBypassInstalled(
+    JNIEnv *,
+    jclass) {
+    return g_license_status_bypass_installed.load() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1113,48 +664,27 @@ Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeUninstall(
     JNIEnv *,
     jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
-    g_enabled.store(false);
     do_uninstall_locked();
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeSetEnabled(
-    JNIEnv *,
-    jclass,
-    jboolean enabled) {
-    g_enabled.store(enabled == JNI_TRUE);
-    LOGI("enabled=%d mode=%s", enabled == JNI_TRUE, kMode);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeIsInstalled(
-    JNIEnv *,
-    jclass) {
-    return g_installed.load() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeStatus(
     JNIEnv *env,
     jclass) {
-    char buf[448];
+    char buf[320];
     snprintf(
         buf,
         sizeof(buf),
-        "mode=%s installed=%d enabled=%d base=%p size=0x%zx "
-        "license_site=0x%zx license_patches=%d "
-        "gates_tbz=%d gates_tbnz=%d gates_supplemental=%d patches=%d",
+        "mode=%s bypass_installed=%d icu_neutralized=%d base=%p size=0x%zx "
+        "site=0x%zx->0x%zx patches=%zu",
         kMode,
-        g_installed.load() ? 1 : 0,
-        g_enabled.load() ? 1 : 0,
+        g_license_status_bypass_installed.load() ? 1 : 0,
+        g_icu_rtq_neutralized.load() ? 1 : 0,
         g_libapp_base,
         g_libapp_size,
-        static_cast<size_t>(g_license_publish_rva),
-        g_license_patches.load(),
-        g_gate_tbz.load(),
-        g_gate_tbnz.load(),
-        g_gate_supplemental.load(),
-        g_patch_count.load());
+        static_cast<size_t>(g_license_status_rva),
+        static_cast<size_t>(g_license_status_target_rva),
+        g_patches.size());
     return env->NewStringUTF(buf);
 }
 
@@ -1164,6 +694,20 @@ Java_com_xiyunmn_reedenhook_feature_premium_NativeNetworkGuard_nativeInstall(
     jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
     return install_network_guard_locked();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xiyunmn_reedenhook_feature_premium_NativeNetworkGuard_nativeNeutralizeIcuRtq(
+    JNIEnv *env,
+    jclass,
+    jstring library_path) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const char *raw = library_path ? env->GetStringUTFChars(library_path, nullptr) : nullptr;
+    const int rc = neutralize_icu_rtq_locked(raw);
+    if (raw != nullptr) {
+        env->ReleaseStringUTFChars(library_path, raw);
+    }
+    return rc;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1210,6 +754,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
     if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
         return JNI_ERR;
     }
-    LOGI("JNI_OnLoad reeden_unlock v0.6.0 network guard with AOT fallback available");
+    LOGI("JNI_OnLoad reeden_unlock v0.7.0 (Reeden >= 2.1.1-beta)");
     return JNI_VERSION_1_6;
 }

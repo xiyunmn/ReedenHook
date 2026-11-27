@@ -3,6 +3,7 @@ package com.xiyunmn.reedenhook.feature.premium
 import android.app.Application
 import android.content.Context
 import android.os.FileObserver
+import dalvik.system.BaseDexClassLoader
 import com.xiyunmn.reedenhook.core.HookApi
 import com.xiyunmn.reedenhook.host.HostAot
 import com.xiyunmn.reedenhook.host.HostPackages
@@ -13,6 +14,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.lang.reflect.Modifier
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
@@ -23,7 +25,6 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.Locale
 import java.util.WeakHashMap
@@ -34,28 +35,26 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Network-first license override.
+ * Reeden (>= 2.1.1-beta) premium license orchestrator.
  *
- * Primary path: block/override license networking and keep a valid local Hive
- * license cache. The legacy Dart AOT gate scanner is only armed as a narrow
- * fallback when the primary path cannot keep any license record present.
+ * Components:
+ * 1. Dynamic runtime-integrity report override (DEX signature scan, no hardcoded obfuscated names)
+ * 2. Native network guard (libflutter.so getaddrinfo GOT hook) + Java HTTP fallback
+ * 3. Offline Hive license cache guardian (`settings.hive`)
+ * 4. Native integrity (`libflutter_icu.so!rt_q`) neutralization + fail-closed license-status bypass
  */
 object NetworkLicenseOverrideFeature {
     private const val TAG = "ReedenHook.Network"
-    private const val TOKEN = "local-license-token-v1381"
-    private const val DEVICE_ID_FALLBACK = "local-device-v1381"
-    private const val ACTIVATED_AT = "2026-07-22T00:00:00.000Z"
+    private const val TOKEN = "tok-8f4a92c17e03d4b5"
+    private const val DEVICE_ID_FALLBACK = "dev-8f4a92c17e03"
     private const val HIVE_SETTINGS_RELATIVE_PATH = "databases/settings.hive"
     private const val HIVE_SETTINGS_FILE_NAME = "settings.hive"
     private const val HIVE_TEMP_FILE_NAME = "settings.hive.tmp"
-    private const val LEGACY_LOG_DIRECTORY = "reedenhook"
     private const val HIVE_STRING_TYPE = 0x04
     private const val HIVE_INT_TYPE = 0x01
     private const val HIVE_KEY_STRING_TYPE = 0x01
     private const val LOCAL_REPAIR_MIN_INTERVAL_MS = 200L
     private const val LOCAL_POLL_INTERVAL_MS = 2_500L
-    private const val AOT_FALLBACK_MIN_MISSING_CHECKS = 3
-    private const val AOT_FALLBACK_MIN_MISSING_AGE_MS = 4_000L
     private const val LOCAL_WATCH_MASK =
         FileObserver.CLOSE_WRITE or
             FileObserver.CREATE or
@@ -77,49 +76,45 @@ object NetworkLicenseOverrideFeature {
     private val localRepairSkips = AtomicInteger(0)
     private val networkGuardStarted = AtomicBoolean(false)
     private val orchestratorLock = Any()
-    private val primaryMissingFailures = AtomicInteger(0)
-    private val aotFallbackArmed = AtomicBoolean(false)
-    private val aotFallbackInstallStarted = AtomicBoolean(false)
-    private val aotFallbackInstalled = AtomicBoolean(false)
-    private val aotCompatibilityRequired = AtomicBoolean(false)
-    private val aotFallbackGeneration = AtomicInteger(0)
+    private val tokenBypassGeneration = AtomicInteger(0)
     private var localLastRepairAt = 0L
-    @Volatile
-    private var primaryFirstMissingAt = 0L
     @Volatile
     private var orchestratorState = OrchestratorState.PRIMARY_START
     private var localObserver: FileObserver? = null
     private val targetConnections = Collections.synchronizedMap(WeakHashMap<Any, String>())
     private val requestBodies = Collections.synchronizedMap(WeakHashMap<Any, ByteArrayOutputStream>())
     private val targetHosts = setOf(
-        "license.reeden.app",
+        "license.reeden.cn",
         "license-cn.reeden.app",
     )
 
-    fun install(module: XposedModule, classLoader: ClassLoader, processName: String) {
+    fun install(
+        module: XposedModule,
+        classLoader: ClassLoader,
+        apkPaths: List<String>,
+        processName: String,
+    ) {
         if (!installed.compareAndSet(false, true)) {
             HookApi.w("NetworkLicenseOverrideFeature already installed", TAG)
             return
         }
         HookApi.i(
             "NetworkLicenseOverrideFeature.install process=${HostPackages.processLabel(processName)}, " +
-                "mode=network_local_primary_aot_fallback hosts=${targetHosts.joinToString(",")}",
+                "hosts=${targetHosts.joinToString(",")}",
             TAG,
         )
-        val runtimeIntegrityOverrideInstalled = RuntimeIntegrityOverrideFeature.install(module, classLoader)
-        aotCompatibilityRequired.set(runtimeIntegrityOverrideInstalled)
+        RuntimeIntegrityOverrideFeature.install(module, classLoader, apkPaths)
         startNativeNetworkGuard("feature.install")
         installLocalLicenseRepairHooks(module)
         installUrlHooks(module)
         installConnectionHooks(module, classLoader)
-        if (runtimeIntegrityOverrideInstalled) {
-            armAotFallback("host_1.38.1_runtime_integrity_compatibility")
-        }
+        installTokenStatusBypassAsync(findNativeLibraryPath(classLoader, HostAot.LIB_FLUTTER_ICU_NAME))
     }
 
     fun installAfterHotReload(
         module: XposedModule,
         classLoader: ClassLoader,
+        apkPaths: List<String>,
         processName: String,
         oldHandles: Collection<XposedInterface.HookHandle>,
     ) {
@@ -129,7 +124,7 @@ object NetworkLicenseOverrideFeature {
             TAG,
         )
         installed.set(false)
-        install(module, classLoader, processName)
+        install(module, classLoader, apkPaths, processName)
     }
 
     fun onHotReloading() {
@@ -146,19 +141,57 @@ object NetworkLicenseOverrideFeature {
         localObserver = null
         localGuardianStarted.set(false)
         networkGuardStarted.set(false)
-        primaryMissingFailures.set(0)
-        primaryFirstMissingAt = 0L
-        aotFallbackArmed.set(false)
-        aotFallbackInstallStarted.set(false)
-        aotFallbackInstalled.set(false)
-        aotCompatibilityRequired.set(false)
-        aotFallbackGeneration.incrementAndGet()
+        tokenBypassGeneration.incrementAndGet()
         NativeNetworkGuard.setEnabled(false)
-        NativePremiumUnlock.setEnabled(false)
         NativePremiumUnlock.uninstall()
         transitionTo(OrchestratorState.PRIMARY_START, "hotReload.cleanup")
         synchronized(localRepairLock) {
             localLastRepairAt = 0L
+        }
+    }
+
+    private fun findNativeLibraryPath(classLoader: ClassLoader, name: String): String? {
+        return runCatching {
+            (classLoader as? BaseDexClassLoader)?.findLibrary(name)
+        }.getOrNull()
+    }
+
+    private fun installTokenStatusBypassAsync(icuLibraryPath: String?) {
+        val rtqCode = NativeNetworkGuard.neutralizeIcuRtq(icuLibraryPath)
+        if (rtqCode != 0) {
+            HookApi.e("Aborting license status bypass because icu rt_q neutralize failed code=$rtqCode", TAG)
+            return
+        }
+        val generation = tokenBypassGeneration.incrementAndGet()
+        Thread(
+            {
+                val delays = longArrayOf(0L, 40L, 60L, 100L, 150L, 250L, 500L, 1_000L, 2_000L, 4_000L)
+                delays.forEachIndexed { index, delayMs ->
+                    if (delayMs > 0) {
+                        runCatching { Thread.sleep(delayMs) }
+                    }
+                    if (generation != tokenBypassGeneration.get()) {
+                        HookApi.i("license status bypass cancelled generation=$generation", TAG)
+                        return@Thread
+                    }
+                    if (!isLibLoaded(HostAot.LIB_APP)) {
+                        return@forEachIndexed
+                    }
+                    val code = NativePremiumUnlock.installLicenseStatusBypass()
+                    if (code == 0 || NativePremiumUnlock.isLicenseStatusBypassInstalled()) {
+                        HookApi.i(
+                            "license status bypass active attempt=$index code=$code status=${NativePremiumUnlock.status()}",
+                            TAG,
+                        )
+                        return@Thread
+                    }
+                    HookApi.w("license status bypass failed attempt=$index code=$code", TAG)
+                }
+                HookApi.e("license status bypass exhausted without install", TAG)
+            },
+        ).apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -195,7 +228,7 @@ object NetworkLicenseOverrideFeature {
             return
         }
 
-        cleanupLegacyArtifacts(appContext)
+        cleanupTempArtifacts(appContext)
         startNativeNetworkGuard(reason)
         handleLocalLicenseCheck(appContext, "$reason.immediate")
         if (!localGuardianStarted.compareAndSet(false, true)) {
@@ -272,6 +305,7 @@ object NetworkLicenseOverrideFeature {
             HookApi.w("local license observer skipped: cannot create ${parent.absolutePath}", TAG)
             return
         }
+        @Suppress("DEPRECATION")
         val observer = object : FileObserver(parent.absolutePath, LOCAL_WATCH_MASK) {
             override fun onEvent(event: Int, path: String?) {
                 if (path != null && path != HIVE_SETTINGS_FILE_NAME) {
@@ -334,8 +368,6 @@ object NetworkLicenseOverrideFeature {
                         reason = reason,
                         path = hiveFile.absolutePath,
                         cause = "intact",
-                        licenseMissingAfterAttempt = false,
-                        inspection = inspection,
                     )
                 }
 
@@ -362,24 +394,17 @@ object NetworkLicenseOverrideFeature {
                 if (!repairedInspection.completeForgedState ||
                     repairedInspection.validPrefixLength != repairedData.size
                 ) {
-                    val missingAfterWrite = repairedInspection.licenseMissingOrDeleted
                     HookApi.w(
                         "local license repair verification pending #$writes reason=$reason " +
                             "cause=${inspection.repairCause} postCause=${repairedInspection.repairCause} " +
-                            "licenseMissing=$missingAfterWrite path=${hiveFile.absolutePath}",
+                            "path=${hiveFile.absolutePath}",
                         TAG,
                     )
                     return@runCatching LocalLicenseResult(
-                        status = if (missingAfterWrite) {
-                            LocalLicenseStatus.FAILED
-                        } else {
-                            LocalLicenseStatus.PENDING_RETRY
-                        },
+                        status = LocalLicenseStatus.PENDING_RETRY,
                         reason = reason,
                         path = hiveFile.absolutePath,
                         cause = repairedInspection.repairCause,
-                        licenseMissingAfterAttempt = missingAfterWrite,
-                        inspection = repairedInspection,
                     )
                 }
                 localLastRepairAt = nowMs
@@ -395,44 +420,27 @@ object NetworkLicenseOverrideFeature {
                     reason = reason,
                     path = hiveFile.absolutePath,
                     cause = inspection.repairCause,
-                    licenseMissingAfterAttempt = false,
-                    inspection = repairedInspection,
                 )
             }.getOrElse { throwable ->
-                val failureInspection = runCatching {
-                    if (hiveFile.exists()) {
-                        inspectHive(hiveFile.readBytes())
-                    } else {
-                        inspectHive(ByteArray(0))
-                    }
-                }.getOrNull()
-                val licenseMissing = failureInspection?.licenseMissingOrDeleted ?: !hiveFile.exists()
                 HookApi.e("local license repair failed reason=$reason", TAG, throwable)
                 LocalLicenseResult(
                     status = LocalLicenseStatus.FAILED,
                     reason = reason,
                     path = hiveFile.absolutePath,
-                    cause = failureInspection?.repairCause ?: (throwable.message ?: throwable.javaClass.name),
-                    licenseMissingAfterAttempt = licenseMissing,
-                    inspection = failureInspection,
-                    throwable = throwable,
+                    cause = throwable.message ?: throwable.javaClass.name,
                 )
             }
         }
     }
 
-    private fun cleanupLegacyArtifacts(context: Context) {
+    private fun cleanupTempArtifacts(context: Context) {
         runCatching {
-            val legacyRoot = File(context.filesDir, LEGACY_LOG_DIRECTORY)
-            if (legacyRoot.exists()) {
-                legacyRoot.walkBottomUp().forEach(File::delete)
-            }
             val databaseDir = File(context.filesDir, "databases")
             databaseDir.listFiles { file ->
                 file.isFile && (file.name.endsWith(".bak") || file.name.endsWith(".tmp"))
             }?.forEach(File::delete)
         }.onFailure { throwable ->
-            HookApi.w("legacy artifact cleanup failed: ${throwable.message}", TAG)
+            HookApi.w("temp artifact cleanup failed: ${throwable.message}", TAG)
         }
     }
 
@@ -440,154 +448,26 @@ object NetworkLicenseOverrideFeature {
         when (result.status) {
             LocalLicenseStatus.VALID,
             LocalLicenseStatus.REPAIRED -> {
-                val previousFailures = primaryMissingFailures.getAndSet(0)
-                primaryFirstMissingAt = 0L
-                if (!aotFallbackInstalled.get() && !aotCompatibilityRequired.get()) {
-                    aotFallbackArmed.set(false)
-                    aotFallbackGeneration.incrementAndGet()
-                }
-                if (previousFailures > 0) {
-                    HookApi.i(
-                        "primary license recovered reason=${result.reason} " +
-                            "previousMissingFailures=$previousFailures cause=${result.cause}",
-                        TAG,
-                    )
-                }
                 val nextState = if (NativeNetworkGuard.isInstalled()) {
                     OrchestratorState.PRIMARY_STABLE
                 } else {
                     OrchestratorState.LOCAL_LICENSE_VALID
                 }
-                if (!aotFallbackInstalled.get() && !aotFallbackArmed.get()) {
-                    transitionTo(nextState, "license.${result.status.name.lowercase(Locale.US)}.${result.reason}")
-                }
+                transitionTo(nextState, "license.${result.status.name.lowercase(Locale.US)}.${result.reason}")
             }
             LocalLicenseStatus.PENDING_RETRY,
-            LocalLicenseStatus.SKIPPED -> Unit
-            LocalLicenseStatus.FAILED -> {
-                if (result.licenseMissingAfterAttempt) {
-                    notePrimaryLicenseMissing(result)
-                } else {
-                    primaryMissingFailures.set(0)
-                    primaryFirstMissingAt = 0L
-                    HookApi.w(
-                        "primary license repair failed but license is not missing; " +
-                            "AOT fallback not armed reason=${result.reason} cause=${result.cause}",
-                        TAG,
-                    )
-                }
-            }
+            LocalLicenseStatus.SKIPPED,
+            LocalLicenseStatus.FAILED -> Unit
         }
     }
 
     private fun onNetworkGuardReady(reason: String) {
-        if (aotFallbackInstalled.get()) {
-            return
-        }
-        if (aotCompatibilityRequired.get() && aotFallbackArmed.get()) {
-            return
-        }
         val nextState = when (orchestratorState) {
             OrchestratorState.LOCAL_LICENSE_VALID,
             OrchestratorState.PRIMARY_STABLE -> OrchestratorState.PRIMARY_STABLE
             else -> OrchestratorState.NETWORK_GUARD_READY
         }
         transitionTo(nextState, "networkGuard.$reason")
-    }
-
-    private fun notePrimaryLicenseMissing(result: LocalLicenseResult) {
-        if (aotFallbackInstalled.get()) {
-            return
-        }
-        val nowMs = System.currentTimeMillis()
-        if (primaryFirstMissingAt == 0L) {
-            primaryFirstMissingAt = nowMs
-        }
-        val count = primaryMissingFailures.incrementAndGet()
-        val ageMs = nowMs - primaryFirstMissingAt
-        val readyForFallback =
-            count >= AOT_FALLBACK_MIN_MISSING_CHECKS &&
-                ageMs >= AOT_FALLBACK_MIN_MISSING_AGE_MS
-        HookApi.w(
-            "primary license missing after repair reason=${result.reason} cause=${result.cause} " +
-                "count=$count ageMs=$ageMs fallback=${if (readyForFallback) "arming" else "waiting"}",
-            TAG,
-        )
-        if (readyForFallback) {
-            armAotFallback(
-                reason = "license_missing count=$count ageMs=$ageMs cause=${result.cause}",
-            )
-        }
-    }
-
-    private fun armAotFallback(reason: String) {
-        if (aotFallbackInstalled.get()) {
-            return
-        }
-        aotFallbackArmed.set(true)
-        transitionTo(OrchestratorState.FALLBACK_ARMED, reason)
-        startAotFallbackInstall(reason, aotFallbackGeneration.get())
-    }
-
-    private fun startAotFallbackInstall(reason: String, generation: Int) {
-        if (!aotFallbackInstallStarted.compareAndSet(false, true)) {
-            return
-        }
-        Thread(
-            {
-                try {
-                    val attempts = longArrayOf(0L, 500L, 1_500L, 3_000L, 5_000L)
-                    attempts.forEachIndexed { index, delayMs ->
-                        if (delayMs > 0) {
-                            runCatching { Thread.sleep(delayMs) }
-                        }
-                        if (!isAotFallbackStillArmed(generation)) {
-                            HookApi.i("AOT fallback cancelled reason=$reason generation=$generation", TAG)
-                            return@Thread
-                        }
-                        if (!isLibLoaded(HostAot.LIB_APP)) {
-                            HookApi.w("AOT fallback waiting for ${HostAot.LIB_APP} reason=$reason attempt=$index", TAG)
-                            return@forEachIndexed
-                        }
-                        if (!NativePremiumUnlock.ensureLoaded()) {
-                            HookApi.e("AOT fallback native load failed reason=$reason attempt=$index", TAG)
-                            return@forEachIndexed
-                        }
-                        val code = NativePremiumUnlock.install()
-                        val installedNow = NativePremiumUnlock.isInstalled()
-                        if (installedNow) {
-                            aotFallbackInstalled.set(true)
-                            NativePremiumUnlock.setEnabled(true)
-                            transitionTo(
-                                OrchestratorState.AOT_GATE_INSTALLED,
-                                "reason=$reason attempt=$index code=$code status=${NativePremiumUnlock.status()}",
-                            )
-                            return@Thread
-                        }
-                        HookApi.e("AOT fallback install failed reason=$reason attempt=$index code=$code", TAG)
-                    }
-                    if (isAotFallbackStillArmed(generation) && !aotFallbackInstalled.get()) {
-                        HookApi.e(
-                            "AOT fallback exhausted reason=$reason status=${NativePremiumUnlock.status()}",
-                            TAG,
-                        )
-                    }
-                } finally {
-                    if (!aotFallbackInstalled.get()) {
-                        aotFallbackInstallStarted.set(false)
-                    }
-                }
-            },
-        ).apply {
-            isDaemon = true
-            start()
-        }
-    }
-
-    private fun isAotFallbackStillArmed(generation: Int): Boolean {
-        return aotFallbackArmed.get() &&
-            generation == aotFallbackGeneration.get() &&
-            !aotFallbackInstalled.get()
     }
 
     private fun transitionTo(next: OrchestratorState, reason: String) {
@@ -818,10 +698,11 @@ object NetworkLicenseOverrideFeature {
         val deviceId = request.deviceId.ifBlank { DEVICE_ID_FALLBACK }
         val orderId = request.orderId.ifBlank { HostAot.FORGE_ORDER_ID }
         val email = request.email.ifBlank { HostAot.FORGE_EMAIL }
+        val nowSeconds = System.currentTimeMillis() / 1000L
         val licenseObject =
-            """{"email":"${json(email)}","licenseKey":"${json(licenseKey)}","license_key":"${json(licenseKey)}","valid":true,"orderId":"${json(orderId)}","order_id":"${json(orderId)}","activatedAt":"$ACTIVATED_AT","activated_at":"$ACTIVATED_AT"}"""
+            """{"email":"${json(email)}","licenseKey":"${json(licenseKey)}","license_key":"${json(licenseKey)}","valid":true,"orderId":"${json(orderId)}","order_id":"${json(orderId)}","activatedAt":$nowSeconds,"maxDevices":3,"deviceCount":1,"token":"$TOKEN","tokenReceivedAt":$nowSeconds}"""
         val activationInfo =
-            """{"email":"${json(email)}","licenseKey":"${json(licenseKey)}","license_key":"${json(licenseKey)}","deviceId":"${json(deviceId)}","device_id":"${json(deviceId)}","valid":true,"orderId":"${json(orderId)}","order_id":"${json(orderId)}","activatedAt":"$ACTIVATED_AT","activated_at":"$ACTIVATED_AT","accessToken":"$TOKEN","access_token":"$TOKEN"}"""
+            """{"email":"${json(email)}","licenseKey":"${json(licenseKey)}","license_key":"${json(licenseKey)}","deviceId":"${json(deviceId)}","device_id":"${json(deviceId)}","valid":true,"orderId":"${json(orderId)}","order_id":"${json(orderId)}","activatedAt":$nowSeconds,"maxDevices":3,"deviceCount":1,"token":"$TOKEN","tokenReceivedAt":$nowSeconds,"accessToken":"$TOKEN","access_token":"$TOKEN"}"""
         val payload =
             """{"success":true,"code":0,"message":"success","accessToken":"$TOKEN","token":"$TOKEN","url":"${json(urlText)}","activationInfo":$activationInfo,"license":$licenseObject,"data":{"success":true,"code":0,"message":"success","accessToken":"$TOKEN","token":"$TOKEN","activationInfo":$activationInfo,"license":$licenseObject}}"""
         return payload.toByteArray(StandardCharsets.UTF_8)
@@ -830,7 +711,7 @@ object NetworkLicenseOverrideFeature {
     private fun buildLocalLicenseFrames(): ByteArray {
         val nowSeconds = System.currentTimeMillis() / 1000L
         val licenseJson =
-            """{"email":"${json(HostAot.FORGE_EMAIL)}","licenseKey":"${json(HostAot.FORGE_LICENSE_KEY)}","valid":true,"orderId":"${json(HostAot.FORGE_ORDER_ID)}","activatedAt":"$ACTIVATED_AT"}"""
+            """{"email":"${json(HostAot.FORGE_EMAIL)}","licenseKey":"${json(HostAot.FORGE_LICENSE_KEY)}","valid":true,"orderId":"${json(HostAot.FORGE_ORDER_ID)}","activatedAt":$nowSeconds,"maxDevices":3,"deviceCount":1,"token":"$TOKEN","tokenReceivedAt":$nowSeconds}"""
         val frames = listOf(
             buildHiveFrame("license", encodeHiveString(licenseJson)),
             buildHiveFrame("license_key", encodeHiveString(HostAot.FORGE_LICENSE_KEY)),
@@ -879,7 +760,9 @@ object NetworkLicenseOverrideFeature {
                             )
                             latestLicenseLooksValid =
                                 value.contains(""""valid":true""") &&
-                                value.contains(""""licenseKey":"${HostAot.FORGE_LICENSE_KEY}"""")
+                                value.contains(""""licenseKey":"${HostAot.FORGE_LICENSE_KEY}"""") &&
+                                value.contains(""""token":"$TOKEN"""") &&
+                                value.contains(""""tokenReceivedAt":""")
                         }.onFailure {
                             latestLicenseLooksValid = false
                         }
@@ -1169,8 +1052,6 @@ object NetworkLicenseOverrideFeature {
         NETWORK_GUARD_READY,
         LOCAL_LICENSE_VALID,
         PRIMARY_STABLE,
-        FALLBACK_ARMED,
-        AOT_GATE_INSTALLED,
     }
 
     private enum class LocalLicenseStatus {
@@ -1186,9 +1067,6 @@ object NetworkLicenseOverrideFeature {
         val reason: String,
         val path: String?,
         val cause: String,
-        val licenseMissingAfterAttempt: Boolean,
-        val inspection: HiveInspection?,
-        val throwable: Throwable? = null,
     ) {
         companion object {
             fun skipped(reason: String, path: String?, cause: String): LocalLicenseResult {
@@ -1197,8 +1075,6 @@ object NetworkLicenseOverrideFeature {
                     reason = reason,
                     path = path,
                     cause = cause,
-                    licenseMissingAfterAttempt = false,
-                    inspection = null,
                 )
             }
         }
@@ -1224,9 +1100,6 @@ object NetworkLicenseOverrideFeature {
                     latestOkTimeLooksValid &&
                     latestFailedCountLooksValid &&
                     latestAccessTokenLooksValid
-
-        val licenseMissingOrDeleted: Boolean
-            get() = !latestLicenseSeen || latestLicenseDeleted
 
         val repairCause: String
             get() = buildList {

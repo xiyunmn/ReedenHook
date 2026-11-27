@@ -1,124 +1,58 @@
 # ReedenHook
 
-ReedenHook 是面向 Reeden 的 LSPosed 模块，用于在本机授权的测试环境中保持会员状态与功能解锁稳定。模块基于现代 libxposed API 102 开发。
+ReedenHook 是面向 Android 端 Reeden（`app.reeden`）的 LSPosed 模块，基于 libxposed API 102 开发。
+## 版本与兼容范围
 
-当前主要适配：
+- **当前模块版本**：`0.7.0`（`versionCode 16`，包名 `com.xiyunmn.reedenhook`）
+- **兼容起点**：**Reeden `2.1.1-beta`（build `810`）**，仅支持 `arm64-v8a`
 
-```text
-Reeden 1.38.1 build 733
-app.reeden
-```
+## 环境要求
 
-当前模块版本：
+- Android 8.0 及以上（`minSdk 26`），`arm64-v8a` 设备
+- 支持 libxposed API 102 的 LSPosed 框架
+- Reeden `2.1.1-beta`（`810`）或更高版本
 
-```text
-ReedenHook 0.6.0
-com.xiyunmn.reedenhook
-```
+## 安装与使用
 
-## 安装
+1. 安装 `ReedenHook` APK，并在 LSPosed 管理器中启用模块。
+2. 作用域仅勾选 Reeden（`app.reeden`）。
+3. 强制停止 Reeden 后重新打开。
+4. 进入应用检查是否正常。
 
-1. 在支持 libxposed API 102 的 LSPosed 中安装并启用模块。
-2. 将作用域只设置为 Reeden（`app.reeden`）。
-3. 强制停止并重新启动 Reeden。
-4. 打开 Reeden 后确认会员状态和会员功能是否保持可用（有时可能需要第二次冷启动后生效）。
-5. 如需排查问题，使用 logcat 查看模块标签。
+## 工作机制
 
-模块没有独立设置界面；安装、启用作用域并重启宿主后自动生效。
+- 仅拦截 Reeden 的许可证校验请求，不影响阅读同步、下载等正常联网功能。
+- 在本地维护离线许可证状态，保持应用已激活状态，同时不向宿主目录写入额外日志文件。
+- 采用动态识别方式适配宿主结构；若后续版本变动导致无法匹配，模块会自动跳过修改，避免造成闪退。
 
-## 主要功能
+## 日志排查
 
-- 优先通过网络覆写与本地许可证维护保持会员状态。
-- 自动写入、检查并修复宿主本地许可证缓存。
-- 只阻断许可证校验相关域名，不影响宿主其它网络请求。
-- 兼容 1.38.1 新增的运行时完整性报告。
-- 1.38.1 检测到完整性上报链时主动启用 AOT gate 兼容路径。
+若安装后未生效，可先按以下步骤检查：
 
-## 当前策略
+1. 确认已在 LSPosed 管理器中启用模块，且作用域已勾选 Reeden（`app.reeden`）。
+2. 强制停止 Reeden 后重新打开，确保生效。
+3. 确认设备为 `arm64-v8a` 架构，且 Reeden 版本不低于 `2.1.1-beta`（`810`）。
 
-模块入口保持单一路径：
-
-```text
-Runtime integrity report override + local license forge -> primary path
-AOT gate compatibility -> required for 1.38.1
-```
-
-1.38.1 中完整性报告与许可证发布序列已经解耦，因此出现 `FALLBACK_ARMED` / `AOT_GATE_INSTALLED` 是兼容路径正常工作的一部分，不代表许可证文件修复失败。
-
-## 使用建议
-
-- 首次安装或升级模块后，先强制停止 Reeden，再重新打开。
-- 宿主版本更新后，请先确认基础启动、会员状态和核心会员功能是否正常。
-- 不建议同时启用其它会修改 Reeden 会员、许可证或网络校验逻辑的模块。
-- 如果会员状态启动后很快回退，优先查看 logcat 中的 `local license`、`network guard`、`Runtime report` 和 `AOT_GATE_INSTALLED` 记录。
-
-## 日志
-
-logcat 标签：
-
-```text
-ReedenHook
-ReedenHook.Module
-ReedenHook.Network
-ReedenHook.Native
-```
-
-常用查看命令：
+如需进一步排查，可在 LSPosed 管理器的日志页面查看模块日志，或通过 ADB 导出：
 
 ```powershell
-adb logcat -d -s ReedenHook ReedenHook.Module ReedenHook.Network ReedenHook.Native
+adb logcat -d -s ReedenHook ReedenHook.Module ReedenHook.Network ReedenHook.Integrity ReedenHook.Native
 ```
 
-正常日志通常会包含：
+- **没有模块相关日志**：模块尚未注入，请重新检查 LSPosed 启用状态、作用域勾选，并再次强制停止后重新打开 Reeden。
+- **日志提示匹配失败或异常**：通常说明新版本 Reeden 调整了内部结构，模块已自动跳过修改。
 
-```text
-NetworkLicenseOverrideFeature.install
-network guard hooked libflutter.so!getaddrinfo
-license getaddrinfo blocked
-local license cache intact
-PRIMARY_STABLE
-```
+## 从源码构建
 
-发生异常时重点关注：
-
-```text
-Runtime report override hit
-AOT_GATE_INSTALLED
-FATAL EXCEPTION
-UnsatisfiedLinkError
-```
-
-## 兼容性
-
-当前真机验证版本为 Reeden 1.38.1 build 733。Reeden 1.37.1 build 694 是行为对比基线。
-
-跨版本兼容主要依赖以下内容是否保持稳定：
-
-- 许可证域名仍为 `license.reeden.app` 或 `license-cn.reeden.app`。
-- 本地许可证仍存储在 `settings.hive`。
-- 许可证相关键名和 Hive 加密格式没有变化。
-- Flutter / Dart AOT 的兜底门禁结构仍能被唯一识别。
-
-小版本更新通常优先验证主路径；只有主路径失效时才需要重新分析 AOT 兜底。
-
-## 构建
-
-构建需要 JDK 17、Android SDK 和 NDK。推荐使用 PowerShell 7：
+构建需要 JDK 17、Android SDK 与 NDK（项目配置见 [app/build.gradle.kts](app/build.gradle.kts)）。在 PowerShell 7 下执行：
 
 ```powershell
-cd E:\AndroidStudioProjects\ReedenHook
-.\gradlew.bat :app:assembleDebug
-```
-
-安装调试包：
-
-```powershell
+.\gradlew.bat verifyArchitecture :app:assembleDebug
 adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
-项目会在 `:app:preBuild` 前执行架构检查，确认 libxposed API 102 元数据、作用域和入口配置没有偏离。
-
+`:verifyArchitecture` 会在构建前自动校验 libxposed API 102 元数据、单宿主作用域与入口声明。
 
 ## 免责声明
 
-使用 LSPosed 模块可能导致宿主异常、功能失效、数据损坏或其它不可预期后果，请在使用前做好备份，并自行承担使用风险。
+本项目仅供本地学习、逆向研究与授权测试使用。修改第三方应用运行时行为可能导致宿主异常、功能失效或本地数据损坏，请提前备份个人数据并自行承担使用风险。

@@ -11,12 +11,12 @@ android {
         applicationId = "com.xiyunmn.reedenhook"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.6.0"
+        versionCode = 16
+        versionName = "0.7.0"
 
         buildConfigField("String", "HOST_PACKAGE", "\"app.reeden\"")
-        buildConfigField("String", "HOST_VERSION_NAME", "\"1.38.1\"")
-        buildConfigField("int", "HOST_VERSION_CODE", "733")
+        buildConfigField("String", "HOST_BASELINE_VERSION_NAME", "\"2.1.1-beta\"")
+        buildConfigField("int", "HOST_BASELINE_VERSION_CODE", "810")
 
         ndk {
             abiFilters += listOf("arm64-v8a")

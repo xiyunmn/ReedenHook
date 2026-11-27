@@ -1,13 +1,13 @@
 package com.xiyunmn.reedenhook.host
 
 /**
- * Host package constants for the currently verified Reeden host build.
- * Keep in sync with META-INF/xposed/scope.list.
+ * Host package metadata for Reeden (app.reeden).
+ * Keep TARGET in sync with META-INF/xposed/scope.list.
  */
 object HostPackages {
     const val TARGET: String = "app.reeden"
-    const val VERSION_NAME: String = "1.38.1"
-    const val VERSION_CODE: Int = 733
+    const val BASELINE_VERSION_NAME: String = "2.1.1-beta"
+    const val BASELINE_VERSION_CODE: Int = 810
 
     fun isTargetPackage(packageName: String): Boolean = packageName == TARGET
 

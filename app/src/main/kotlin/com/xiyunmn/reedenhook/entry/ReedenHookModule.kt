@@ -15,13 +15,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Modern libxposed API 102 entry for Reeden (app.reeden).
- *
- * Competition mode is network-first: keep networking/local license as the
- * active path and let the network feature arm AOT gates only as fallback.
  */
 class ReedenHookModule : XposedModule() {
     private var processName: String = ""
     private var hostClassLoader: ClassLoader? = null
+    private var hostApkPaths: List<String> = emptyList()
     private val installed = AtomicBoolean(false)
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
@@ -31,7 +29,7 @@ class ReedenHookModule : XposedModule() {
             Log.INFO,
             TAG,
             "Module loaded: process=$processName, api=$apiVersion, " +
-                "host=${HostPackages.TARGET} ${HostPackages.VERSION_NAME}",
+                "host=${HostPackages.TARGET} baseline=${HostPackages.BASELINE_VERSION_NAME}(${HostPackages.BASELINE_VERSION_CODE})",
         )
     }
 
@@ -62,13 +60,19 @@ class ReedenHookModule : XposedModule() {
             return
         }
 
+        val appInfo = param.applicationInfo
+        val apkPaths = buildList {
+            appInfo.sourceDir?.let(::add)
+            appInfo.splitSourceDirs?.forEach(::add)
+        }
+        hostClassLoader = param.classLoader
+        hostApkPaths = apkPaths
+
         HookApi.i(
             "Target ready: package=${param.packageName}, process=$processName, " +
-                "classLoader=${param.classLoader}, dartBaseline=${HostAot.DART_VERSION}, " +
-                "mode=network_local_primary_aot_fallback",
+                "classLoader=${param.classLoader}, dartBaseline=${HostAot.DART_VERSION}",
         )
-        hostClassLoader = param.classLoader
-        NetworkLicenseOverrideFeature.install(this, param.classLoader, processName)
+        NetworkLicenseOverrideFeature.install(this, param.classLoader, apkPaths, processName)
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
@@ -89,8 +93,6 @@ class ReedenHookModule : XposedModule() {
             "Hot reloaded: process=${HostPackages.processLabel(processName)}, " +
                 "oldHandles=${param.oldHookHandles.size}",
         )
-        // Re-install happens on next package-ready style path if host re-invokes;
-        // for API 102 hot reload we re-run feature install when still in target process.
         if (HostPackages.isMainProcess(processName) && installed.compareAndSet(false, true)) {
             val classLoader = hostClassLoader ?: ReedenHookModule::class.java.classLoader
             if (classLoader == null) {
@@ -99,6 +101,7 @@ class ReedenHookModule : XposedModule() {
                 NetworkLicenseOverrideFeature.installAfterHotReload(
                     this,
                     classLoader,
+                    hostApkPaths,
                     processName,
                     param.oldHookHandles,
                 )

@@ -1,9 +1,9 @@
 id=com.xiyunmn.reedenhook
 name=ReedenHook
 author=xiyunmn
-description=LSPosed module for Reeden (app.reeden). Network/local license primary with AOT fallback, no root.
-version=0.6.0
-versionCode=14
+description=LSPosed module for Reeden (app.reeden >= 2.1.1-beta / build 810), no root required.
+version=0.7.0
+versionCode=16
 minApiVersion=102
 targetApiVersion=102
 staticScope=true

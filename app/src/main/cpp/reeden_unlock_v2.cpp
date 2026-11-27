@@ -95,6 +95,7 @@ GetAddrInfoFn g_real_getaddrinfo = nullptr;
 std::atomic<bool> g_icu_rtq_neutralized{false};
 uint32_t *g_icu_rtq_addr = nullptr;
 uint32_t g_icu_rtq_orig[2]{0, 0};
+bool g_icu_rtq_has_orig = false;
 
 std::atomic<bool> g_license_status_bypass_installed{false};
 uintptr_t g_license_status_rva = 0;
@@ -171,9 +172,6 @@ bool patch_pointer_slot(void **slot, void *replacement, void **original) {
         return false;
     }
     *slot = replacement;
-    if (mprotect(reinterpret_cast<void *>(start), page, PROT_READ | PROT_WRITE) != 0) {
-        LOGW("network guard mprotect restore failed slot=%p errno=%d", slot, errno);
-    }
     return *slot == replacement;
 }
 
@@ -546,6 +544,7 @@ int neutralize_icu_rtq_locked(const char *library_path) {
     if (code[0] == kMovW0One && code[1] == kRet) {
         g_icu_rtq_addr = code;
         g_icu_rtq_neutralized.store(true);
+        LOGI("icu rt_q already neutralized addr=%p has_orig=%d", code, g_icu_rtq_has_orig ? 1 : 0);
         return 0;
     }
     if (!set_page_permissions(code, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) {
@@ -553,6 +552,7 @@ int neutralize_icu_rtq_locked(const char *library_path) {
     }
     g_icu_rtq_orig[0] = code[0];
     g_icu_rtq_orig[1] = code[1];
+    g_icu_rtq_has_orig = true;
     code[0] = kMovW0One;
     code[1] = kRet;
     __builtin___clear_cache(
@@ -629,14 +629,21 @@ void do_uninstall_locked() {
     g_license_status_rva = 0;
     g_license_status_target_rva = 0;
     g_license_status_bypass_installed.store(false);
-    if (g_icu_rtq_neutralized.load() && g_icu_rtq_addr != nullptr &&
-        set_page_permissions(g_icu_rtq_addr, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) {
-        g_icu_rtq_addr[0] = g_icu_rtq_orig[0];
-        g_icu_rtq_addr[1] = g_icu_rtq_orig[1];
-        __builtin___clear_cache(
-            reinterpret_cast<char *>(g_icu_rtq_addr),
-            reinterpret_cast<char *>(g_icu_rtq_addr) + 8);
-        set_page_permissions(g_icu_rtq_addr, 8, PROT_READ | PROT_EXEC);
+    if (g_icu_rtq_neutralized.load() && g_icu_rtq_addr != nullptr) {
+        if (g_icu_rtq_has_orig &&
+            set_page_permissions(g_icu_rtq_addr, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+            g_icu_rtq_addr[0] = g_icu_rtq_orig[0];
+            g_icu_rtq_addr[1] = g_icu_rtq_orig[1];
+            __builtin___clear_cache(
+                reinterpret_cast<char *>(g_icu_rtq_addr),
+                reinterpret_cast<char *>(g_icu_rtq_addr) + 8);
+            set_page_permissions(g_icu_rtq_addr, 8, PROT_READ | PROT_EXEC);
+            g_icu_rtq_has_orig = false;
+            g_icu_rtq_orig[0] = 0;
+            g_icu_rtq_orig[1] = 0;
+        } else if (!g_icu_rtq_has_orig) {
+            LOGW("icu rt_q restore skipped: original instructions were not captured");
+        }
         g_icu_rtq_neutralized.store(false);
     }
     LOGI("uninstalled and restored patches");

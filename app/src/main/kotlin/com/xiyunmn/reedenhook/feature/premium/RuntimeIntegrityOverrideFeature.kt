@@ -30,6 +30,13 @@ object RuntimeIntegrityOverrideFeature {
 
     fun install(module: XposedModule, classLoader: ClassLoader, apkPaths: List<String>): Boolean {
         val candidates = scanIntegrityReporterCandidates(apkPaths)
+        if (candidates == null) {
+            HookApi.e(
+                "Runtime report dynamic scan aborted due to APK/DEX read error apks=${apkPaths.size} (fail-closed)",
+                TAG,
+            )
+            return false
+        }
         if (candidates.size != 1) {
             HookApi.e(
                 "Runtime report dynamic scan failed: matches=${candidates.size} " +
@@ -109,14 +116,15 @@ object RuntimeIntegrityOverrideFeature {
         val nativeMethodName: String,
     )
 
-    private fun scanIntegrityReporterCandidates(apkPaths: List<String>): List<ReporterCandidate> {
+    private fun scanIntegrityReporterCandidates(apkPaths: List<String>): List<ReporterCandidate>? {
         val found = LinkedHashMap<String, ReporterCandidate>()
-        apkPaths.distinct().forEach { path ->
+        for (path in apkPaths.distinct()) {
             val file = File(path)
             if (!file.isFile) {
-                return@forEach
+                HookApi.w("Runtime report APK path missing or unreadable path=$path", TAG)
+                return null
             }
-            runCatching {
+            val ok = runCatching {
                 ZipFile(file).use { zip ->
                     val entries = zip.entries()
                     while (entries.hasMoreElements()) {
@@ -134,6 +142,9 @@ object RuntimeIntegrityOverrideFeature {
                 }
             }.onFailure { throwable ->
                 HookApi.w("Runtime report DEX scan failed path=$path err=${throwable.message}", TAG)
+            }.isSuccess
+            if (!ok) {
+                return null
             }
         }
         return found.values.toList()
@@ -290,6 +301,9 @@ object RuntimeIntegrityOverrideFeature {
             var shift = 0
             var pos = offset
             while (true) {
+                if (shift > 28) {
+                    error("uleb128 exceeds 5 bytes at $offset")
+                }
                 val b = dex[pos++].toInt() and 0xFF
                 result = result or ((b and 0x7F) shl shift)
                 if ((b and 0x80) == 0) {
@@ -302,10 +316,16 @@ object RuntimeIntegrityOverrideFeature {
 
         fun skipUleb128(offset: Int) {
             var pos = offset
-            while ((dex[pos++].toInt() and 0x80) != 0) {
-                // advance
+            var count = 0
+            while (true) {
+                if (++count > 5) {
+                    error("uleb128 exceeds 5 bytes at $offset")
+                }
+                if ((dex[pos++].toInt() and 0x80) == 0) {
+                    nextCursor = pos
+                    return
+                }
             }
-            nextCursor = pos
         }
 
         fun typeDescriptor(typeIdx: Int): String {

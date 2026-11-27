@@ -75,7 +75,10 @@ object NetworkLicenseOverrideFeature {
     private val localRepairWrites = AtomicInteger(0)
     private val localRepairSkips = AtomicInteger(0)
     private val networkGuardStarted = AtomicBoolean(false)
+    private val integrityOverrideReady = AtomicBoolean(false)
+    private val localLicenseReady = AtomicBoolean(false)
     private val orchestratorLock = Any()
+    private val tokenBypassLock = Any()
     private val tokenBypassGeneration = AtomicInteger(0)
     private var localLastRepairAt = 0L
     @Volatile
@@ -103,7 +106,7 @@ object NetworkLicenseOverrideFeature {
                 "hosts=${targetHosts.joinToString(",")}",
             TAG,
         )
-        RuntimeIntegrityOverrideFeature.install(module, classLoader, apkPaths)
+        integrityOverrideReady.set(RuntimeIntegrityOverrideFeature.install(module, classLoader, apkPaths))
         startNativeNetworkGuard("feature.install")
         installLocalLicenseRepairHooks(module)
         installUrlHooks(module)
@@ -141,9 +144,13 @@ object NetworkLicenseOverrideFeature {
         localObserver = null
         localGuardianStarted.set(false)
         networkGuardStarted.set(false)
-        tokenBypassGeneration.incrementAndGet()
-        NativeNetworkGuard.setEnabled(false)
-        NativePremiumUnlock.uninstall()
+        integrityOverrideReady.set(false)
+        localLicenseReady.set(false)
+        synchronized(tokenBypassLock) {
+            tokenBypassGeneration.incrementAndGet()
+            NativeNetworkGuard.setEnabled(false)
+            NativePremiumUnlock.uninstall()
+        }
         transitionTo(OrchestratorState.PRIMARY_START, "hotReload.cleanup")
         synchronized(localRepairLock) {
             localLastRepairAt = 0L
@@ -157,12 +164,17 @@ object NetworkLicenseOverrideFeature {
     }
 
     private fun installTokenStatusBypassAsync(icuLibraryPath: String?) {
-        val rtqCode = NativeNetworkGuard.neutralizeIcuRtq(icuLibraryPath)
-        if (rtqCode != 0) {
-            HookApi.e("Aborting license status bypass because icu rt_q neutralize failed code=$rtqCode", TAG)
-            return
+        val generation = synchronized(tokenBypassLock) {
+            if (!installed.get()) {
+                return
+            }
+            val rtqCode = NativeNetworkGuard.neutralizeIcuRtq(icuLibraryPath)
+            if (rtqCode != 0) {
+                HookApi.e("Aborting license status bypass because icu rt_q neutralize failed code=$rtqCode", TAG)
+                return
+            }
+            tokenBypassGeneration.incrementAndGet()
         }
-        val generation = tokenBypassGeneration.incrementAndGet()
         Thread(
             {
                 val delays = longArrayOf(0L, 40L, 60L, 100L, 150L, 250L, 500L, 1_000L, 2_000L, 4_000L)
@@ -177,12 +189,24 @@ object NetworkLicenseOverrideFeature {
                     if (!isLibLoaded(HostAot.LIB_APP)) {
                         return@forEachIndexed
                     }
-                    val code = NativePremiumUnlock.installLicenseStatusBypass()
-                    if (code == 0 || NativePremiumUnlock.isLicenseStatusBypassInstalled()) {
+                    val (cancelled, code, active) = synchronized(tokenBypassLock) {
+                        if (generation != tokenBypassGeneration.get() || !installed.get()) {
+                            Triple(true, -1, false)
+                        } else {
+                            val rc = NativePremiumUnlock.installLicenseStatusBypass()
+                            Triple(false, rc, rc == 0 || NativePremiumUnlock.isLicenseStatusBypassInstalled())
+                        }
+                    }
+                    if (cancelled) {
+                        HookApi.i("license status bypass cancelled generation=$generation", TAG)
+                        return@Thread
+                    }
+                    if (active) {
                         HookApi.i(
                             "license status bypass active attempt=$index code=$code status=${NativePremiumUnlock.status()}",
                             TAG,
                         )
+                        refreshOrchestratorState("tokenBypass.attempt.$index")
                         return@Thread
                     }
                     HookApi.w("license status bypass failed attempt=$index code=$code", TAG)
@@ -283,6 +307,9 @@ object NetworkLicenseOverrideFeature {
                     if (delayMs > 0) {
                         runCatching { Thread.sleep(delayMs) }
                     }
+                    if (!installed.get()) {
+                        return@Thread
+                    }
                     val code = NativeNetworkGuard.install("$reason.native.$index")
                     if (code == 0 || NativeNetworkGuard.isInstalled()) {
                         onNetworkGuardReady("$reason.native.$index")
@@ -380,12 +407,21 @@ object NetworkLicenseOverrideFeature {
                     }
                 } else {
                     val tempFile = File(hiveFile.parentFile, HIVE_TEMP_FILE_NAME)
-                    tempFile.writeBytes(repaired)
-                    if (hiveFile.exists() && !hiveFile.delete()) {
-                        error("cannot replace ${hiveFile.absolutePath}")
-                    }
-                    if (!tempFile.renameTo(hiveFile)) {
-                        error("cannot rename ${tempFile.absolutePath}")
+                    try {
+                        tempFile.writeBytes(repaired)
+                        if (hiveFile.exists() && !hiveFile.delete()) {
+                            error("cannot replace ${hiveFile.absolutePath}")
+                        }
+                        if (!tempFile.renameTo(hiveFile)) {
+                            error("cannot rename ${tempFile.absolutePath}")
+                        }
+                    } catch (throwable: Throwable) {
+                        runCatching {
+                            if (tempFile.isFile) {
+                                tempFile.delete()
+                            }
+                        }
+                        throw throwable
                     }
                 }
                 val writes = localRepairWrites.incrementAndGet()
@@ -435,10 +471,10 @@ object NetworkLicenseOverrideFeature {
 
     private fun cleanupTempArtifacts(context: Context) {
         runCatching {
-            val databaseDir = File(context.filesDir, "databases")
-            databaseDir.listFiles { file ->
-                file.isFile && (file.name.endsWith(".bak") || file.name.endsWith(".tmp"))
-            }?.forEach(File::delete)
+            val tempFile = File(File(context.filesDir, "databases"), HIVE_TEMP_FILE_NAME)
+            if (tempFile.isFile) {
+                tempFile.delete()
+            }
         }.onFailure { throwable ->
             HookApi.w("temp artifact cleanup failed: ${throwable.message}", TAG)
         }
@@ -448,26 +484,34 @@ object NetworkLicenseOverrideFeature {
         when (result.status) {
             LocalLicenseStatus.VALID,
             LocalLicenseStatus.REPAIRED -> {
-                val nextState = if (NativeNetworkGuard.isInstalled()) {
-                    OrchestratorState.PRIMARY_STABLE
-                } else {
-                    OrchestratorState.LOCAL_LICENSE_VALID
-                }
-                transitionTo(nextState, "license.${result.status.name.lowercase(Locale.US)}.${result.reason}")
+                localLicenseReady.set(true)
+                refreshOrchestratorState("license.${result.status.name.lowercase(Locale.US)}.${result.reason}")
+            }
+            LocalLicenseStatus.FAILED -> {
+                localLicenseReady.set(false)
+                refreshOrchestratorState("license.failed.${result.reason}")
             }
             LocalLicenseStatus.PENDING_RETRY,
-            LocalLicenseStatus.SKIPPED,
-            LocalLicenseStatus.FAILED -> Unit
+            LocalLicenseStatus.SKIPPED -> Unit
         }
     }
 
     private fun onNetworkGuardReady(reason: String) {
-        val nextState = when (orchestratorState) {
-            OrchestratorState.LOCAL_LICENSE_VALID,
-            OrchestratorState.PRIMARY_STABLE -> OrchestratorState.PRIMARY_STABLE
-            else -> OrchestratorState.NETWORK_GUARD_READY
+        refreshOrchestratorState("networkGuard.$reason")
+    }
+
+    private fun refreshOrchestratorState(reason: String) {
+        val networkReady = NativeNetworkGuard.isInstalled()
+        val licenseReady = localLicenseReady.get()
+        val bypassReady = NativePremiumUnlock.isLicenseStatusBypassInstalled()
+        val integrityReady = integrityOverrideReady.get()
+        val nextState = when {
+            networkReady && licenseReady && bypassReady && integrityReady -> OrchestratorState.PRIMARY_STABLE
+            licenseReady -> OrchestratorState.LOCAL_LICENSE_VALID
+            networkReady -> OrchestratorState.NETWORK_GUARD_READY
+            else -> OrchestratorState.PRIMARY_START
         }
-        transitionTo(nextState, "networkGuard.$reason")
+        transitionTo(nextState, reason)
     }
 
     private fun transitionTo(next: OrchestratorState, reason: String) {

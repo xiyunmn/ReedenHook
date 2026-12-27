@@ -74,6 +74,12 @@ struct LicenseStatusBypassSite {
     size_t return_count;
 };
 
+struct PremiumStateReadSite {
+    uint32_t *load;
+    uint32_t static_field_offset;
+    uint32_t compressed_true;
+};
+
 using GetAddrInfoFn = int (*)(
     const char *node,
     const char *service,
@@ -514,6 +520,139 @@ std::vector<LicenseStatusBypassSite> scan_license_status_sites(const ImageInfo &
     return sites;
 }
 
+struct PremiumStateFieldCount {
+    uint32_t offset;
+    size_t count;
+};
+
+bool is_thr_field_table_load(uint32_t insn, uint32_t reg) {
+    return insn == (0xF9403F40u | reg);
+}
+
+bool is_ldr_x_from_reg(uint32_t insn, uint32_t reg, uint32_t *offset_out) {
+    if ((insn & 0xFFC00000u) != 0xF9400000u ||
+        ((insn >> 5) & 0x1Fu) != reg ||
+        (insn & 0x1Fu) != reg) {
+        return false;
+    }
+    *offset_out = ((insn >> 10) & 0xFFFu) * 8u;
+    return true;
+}
+
+bool is_premium_field_load(uint32_t insn, uint32_t object_reg, uint32_t *field_reg) {
+    if (((insn >> 21) & 0x7FFu) != 0x5C2u ||
+        ((insn >> 12) & 0x1FFu) != 0x27u ||
+        ((insn >> 10) & 0x3u) != 0 ||
+        ((insn >> 5) & 0x1Fu) != object_reg) {
+        return false;
+    }
+    *field_reg = insn & 0x1Fu;
+    return true;
+}
+
+bool is_decompress_add(uint32_t insn, uint32_t reg) {
+    return insn == (0x8B1C8000u | (reg << 5) | reg);
+}
+
+std::vector<PremiumStateReadSite> scan_premium_state_reads(const ImageInfo &image) {
+    std::vector<PremiumStateReadSite> sites;
+    for (const ExecutableSegment &segment : image.executable_segments) {
+        const size_t total_insns = segment.size / sizeof(uint32_t);
+        if (total_insns < 16) {
+            continue;
+        }
+        auto *words = reinterpret_cast<uint32_t *>(segment.start);
+        for (size_t i = 0; i + 16 <= total_insns; ++i) {
+            const uint32_t object_reg = words[i] & 0x1Fu;
+            if (!is_thr_field_table_load(words[i], object_reg)) {
+                continue;
+            }
+            uint32_t static_field_offset = 0;
+            if (!is_ldr_x_from_reg(words[i + 1], object_reg, &static_field_offset)) {
+                continue;
+            }
+            for (size_t j = i + 2; j < i + 15; ++j) {
+                uint32_t field_reg = 0;
+                if (!is_premium_field_load(words[j], object_reg, &field_reg)) {
+                    continue;
+                }
+                if (!is_decompress_add(words[j + 1], field_reg)) {
+                    continue;
+                }
+                sites.push_back(PremiumStateReadSite{
+                    &words[j],
+                    static_field_offset,
+                    0x52800400u | field_reg,
+                });
+                break;
+            }
+        }
+    }
+    return sites;
+}
+
+int install_premium_state_override_locked(const ImageInfo &image) {
+    const std::vector<PremiumStateReadSite> sites = scan_premium_state_reads(image);
+    if (sites.empty()) {
+        LOGE("premium state override scan failed: no field_27 reads");
+        return -1;
+    }
+
+    std::vector<PremiumStateFieldCount> counts;
+    for (const PremiumStateReadSite &site : sites) {
+        bool found = false;
+        for (PremiumStateFieldCount &count : counts) {
+            if (count.offset == site.static_field_offset) {
+                count.count += 1;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            counts.push_back(PremiumStateFieldCount{site.static_field_offset, 1});
+        }
+    }
+
+    uint32_t best_offset = 0;
+    size_t best_count = 0;
+    size_t second_count = 0;
+    for (const PremiumStateFieldCount &count : counts) {
+        if (count.count > best_count) {
+            second_count = best_count;
+            best_count = count.count;
+            best_offset = count.offset;
+        } else if (count.count > second_count) {
+            second_count = count.count;
+        }
+    }
+    if (best_count < 32 || (second_count > 0 && best_count < second_count * 2)) {
+        LOGE(
+            "premium state override scan failed: dominant field=0x%x count=%zu second=%zu",
+            best_offset,
+            best_count,
+            second_count);
+        return -2;
+    }
+
+    size_t patched_count = 0;
+    for (const PremiumStateReadSite &site : sites) {
+        if (site.static_field_offset != best_offset) {
+            continue;
+        }
+        if (!patch_instruction(site.load, site.compressed_true)) {
+            return -3;
+        }
+        patched_count += 1;
+    }
+    LOGI(
+        "premium state override installed field=0x%x reads=%zu second=%zu patches=%zu",
+        best_offset,
+        best_count,
+        second_count,
+        patched_count);
+    return 0;
+}
+
 int neutralize_icu_rtq_locked(const char *library_path) {
     if (g_icu_rtq_neutralized.load()) {
         return 0;
@@ -597,6 +736,10 @@ int install_license_status_bypass_locked() {
     }
     if (!patch_instruction(site.branch, patched)) {
         return -5;
+    }
+    const int premium_state_code = install_premium_state_override_locked(image);
+    if (premium_state_code != 0) {
+        return -6;
     }
     g_license_status_rva = site.rva;
     g_license_status_target_rva = site.target_rva;
@@ -761,6 +904,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
     if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
         return JNI_ERR;
     }
-    LOGI("JNI_OnLoad reeden_unlock v0.7.0 (Reeden >= 2.1.1-beta)");
+    LOGI("JNI_OnLoad reeden_unlock v0.7.1 (Reeden >= 2.1.1-beta)");
     return JNI_VERSION_1_6;
 }

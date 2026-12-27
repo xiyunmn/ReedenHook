@@ -11,8 +11,8 @@ android {
         applicationId = "com.xiyunmn.reedenhook"
         minSdk = 26
         targetSdk = 36
-        versionCode = 16
-        versionName = "0.7.0"
+        versionCode = 17
+        versionName = "0.7.1"
 
         buildConfigField("String", "HOST_PACKAGE", "\"app.reeden\"")
         buildConfigField("String", "HOST_BASELINE_VERSION_NAME", "\"2.1.1-beta\"")

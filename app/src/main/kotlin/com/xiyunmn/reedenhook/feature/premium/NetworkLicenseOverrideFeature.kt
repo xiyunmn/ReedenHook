@@ -107,6 +107,7 @@ object NetworkLicenseOverrideFeature {
             TAG,
         )
         integrityOverrideReady.set(RuntimeIntegrityOverrideFeature.install(module, classLoader, apkPaths))
+        installFlutterLoadHook(module, classLoader)
         startNativeNetworkGuard("feature.install")
         installLocalLicenseRepairHooks(module)
         installUrlHooks(module)
@@ -161,6 +162,28 @@ object NetworkLicenseOverrideFeature {
         return runCatching {
             (classLoader as? BaseDexClassLoader)?.findLibrary(name)
         }.getOrNull()
+    }
+
+    private fun installFlutterLoadHook(module: XposedModule, classLoader: ClassLoader) {
+        val flutterJni = HookApi.findClassOrNull(
+            "io.flutter.embedding.engine.FlutterJNI",
+            classLoader,
+        ) ?: return
+        val loadLibrary = HookApi.findDeclaredMethodOrNull(
+            flutterJni,
+            "loadLibrary",
+            Context::class.java,
+        ) ?: return
+        HookApi.hookAfter(
+            module = module,
+            executable = loadLibrary,
+            feature = "Network.FlutterJNI.loadLibrary",
+            id = "network.FlutterJNI.loadLibrary",
+        ) {
+            if (installed.get()) {
+                startNativeNetworkGuard("FlutterJNI.loadLibrary.after")
+            }
+        }
     }
 
     private fun installTokenStatusBypassAsync(icuLibraryPath: String?) {

@@ -3,7 +3,7 @@
 ReedenHook 是面向 Android 端 Reeden（`app.reeden`）的 LSPosed 模块，基于 libxposed API 102 开发。
 ## 版本与兼容范围
 
-- **当前模块版本**：`0.7.1`（`versionCode 17`，包名 `com.xiyunmn.reedenhook`）
+- **当前模块版本**：`0.7.2`（`versionCode 18`，包名 `com.xiyunmn.reedenhook`）
 - **兼容起点**：**Reeden `2.1.1-beta`（build `810`）**，已验证 **Reeden `2.1.1`（build `821`）**，仅支持 `arm64-v8a`
 
 ## 环境要求

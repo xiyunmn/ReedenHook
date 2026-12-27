@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
@@ -554,6 +555,17 @@ bool is_decompress_add(uint32_t insn, uint32_t reg) {
     return insn == (0x8B1C8000u | (reg << 5) | reg);
 }
 
+bool is_stack_store_including_reg(uint32_t insn, uint32_t reg) {
+    if ((insn & 0xFFC00000u) == 0xA9000000u &&
+        ((insn >> 5) & 0x1Fu) == 15u &&
+        ((insn & 0x1Fu) == reg || ((insn >> 10) & 0x1Fu) == reg)) {
+        return true;
+    }
+    return (insn & 0xFFC00000u) == 0xF9000000u &&
+        ((insn >> 5) & 0x1Fu) == 15u &&
+        (insn & 0x1Fu) == reg;
+}
+
 std::vector<PremiumStateReadSite> scan_premium_state_reads(const ImageInfo &image) {
     std::vector<PremiumStateReadSite> sites;
     for (const ExecutableSegment &segment : image.executable_segments) {
@@ -586,8 +598,49 @@ std::vector<PremiumStateReadSite> scan_premium_state_reads(const ImageInfo &imag
                 });
                 break;
             }
+
+            bool object_stored = false;
+            for (size_t j = i + 2; j < i + 32 && j + 8 < total_insns; ++j) {
+                if (is_stack_store_including_reg(words[j], object_reg)) {
+                    object_stored = true;
+                }
+                if (!object_stored) {
+                    continue;
+                }
+                if (!is_bl(words[j])) {
+                    continue;
+                }
+                for (size_t k = j + 1; k < j + 8; ++k) {
+                    uint32_t field_reg = 0;
+                    if (!is_premium_field_load(words[k], 0, &field_reg) ||
+                        !is_decompress_add(words[k + 1], field_reg)) {
+                        continue;
+                    }
+                    sites.push_back(PremiumStateReadSite{
+                        &words[k],
+                        static_field_offset,
+                        0x52800400u | field_reg,
+                    });
+                    break;
+                }
+                break;
+            }
         }
     }
+    std::sort(
+        sites.begin(),
+        sites.end(),
+        [](const PremiumStateReadSite &left, const PremiumStateReadSite &right) {
+            return left.load < right.load;
+        });
+    sites.erase(
+        std::unique(
+            sites.begin(),
+            sites.end(),
+            [](const PremiumStateReadSite &left, const PremiumStateReadSite &right) {
+                return left.load == right.load;
+            }),
+        sites.end());
     return sites;
 }
 
@@ -904,6 +957,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
     if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
         return JNI_ERR;
     }
-    LOGI("JNI_OnLoad reeden_unlock v0.7.1 (Reeden >= 2.1.1-beta)");
+    LOGI("JNI_OnLoad reeden_unlock v0.7.2 (Reeden >= 2.1.1-beta)");
     return JNI_VERSION_1_6;
 }

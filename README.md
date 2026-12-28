@@ -22,8 +22,9 @@ ReedenHook 是面向 Android 端 Reeden（`app.reeden`）的 LSPosed 模块，�
 ## 工作机制
 
 - 仅拦截 Reeden 的许可证校验请求，不影响阅读同步、下载等正常联网功能。
-- 在本地维护离线许可证状态，保持应用已激活状态，同时不向宿主目录写入额外日志文件。
-- 采用动态识别方式适配宿主结构；若后续版本变动导致无法匹配，模块会自动跳过修改，避免造成闪退。
+- 在宿主尚未打开本地 Hive 配置库的安全窗口内，仅以只追加方式补齐离线状态记录；宿主打开该配置库后立即停止检查与写入，不截断、不覆盖、不改动其它阅读配置，也不向宿主目录写入临时文件或日志文件。
+- 模块更新后不支持热重载，需重启 Reeden 进程生效。
+- 采用动态识别与快照基线特征校验方式适配宿主结构；若后续版本变动导致无法匹配，模块会自动跳过对应修改，避免造成闪退。
 
 ## 日志排查
 
@@ -44,7 +45,7 @@ adb logcat -d -s ReedenHook ReedenHook.Module ReedenHook.Network ReedenHook.Inte
 
 ## 从源码构建
 
-构建需要 JDK 17、Android SDK 与 NDK（项目配置见 [app/build.gradle.kts](app/build.gradle.kts)）。在 PowerShell 7 下执行：
+构建需要 JDK 25、Android SDK 与 NDK（项目配置见 [app/build.gradle.kts](app/build.gradle.kts)）。在 PowerShell 7 下执行：
 
 ```powershell
 .\gradlew.bat verifyArchitecture :app:assembleDebug

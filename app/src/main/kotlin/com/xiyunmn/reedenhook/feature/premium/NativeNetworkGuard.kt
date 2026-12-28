@@ -54,20 +54,6 @@ object NativeNetworkGuard {
         }
     }
 
-    fun neutralizeIcuRtq(libraryPath: String?): Int {
-        if (!ensureLoaded()) {
-            return -100
-        }
-        return runCatching {
-            val code = nativeNeutralizeIcuRtq(libraryPath)
-            HookApi.i("NativeNetworkGuard neutralizeIcuRtq code=$code path=${libraryPath ?: "default"}", TAG)
-            code
-        }.getOrElse { throwable ->
-            HookApi.e("NativeNetworkGuard neutralizeIcuRtq failed", TAG, throwable)
-            -101
-        }
-    }
-
     fun setEnabled(enabled: Boolean) {
         if (!libraryLoaded) {
             return
@@ -81,6 +67,20 @@ object NativeNetworkGuard {
             return false
         }
         return runCatching { nativeIsInstalled() }.getOrDefault(false)
+    }
+
+    fun neutralizeIcuRtq(libraryPath: String?): Int {
+        if (!ensureLoaded()) {
+            return -100
+        }
+        return runCatching {
+            val code = nativeNeutralizeIcuRtq(libraryPath)
+            HookApi.i("NativeNetworkGuard neutralizeIcuRtq code=$code", TAG)
+            code
+        }.getOrElse { throwable ->
+            HookApi.e("NativeNetworkGuard neutralizeIcuRtq failed", TAG, throwable)
+            -101
+        }
     }
 
     fun status(): String {

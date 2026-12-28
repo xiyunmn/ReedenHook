@@ -29,6 +29,10 @@ object RuntimeIntegrityOverrideFeature {
     private val hits = AtomicInteger(0)
 
     fun install(module: XposedModule, classLoader: ClassLoader, apkPaths: List<String>): Boolean {
+        if (apkPaths.isEmpty()) {
+            HookApi.e("Runtime report scan skipped: empty apkPaths (fail-closed)", TAG)
+            return false
+        }
         val candidates = scanIntegrityReporterCandidates(apkPaths)
         if (candidates == null) {
             HookApi.e(
@@ -177,7 +181,13 @@ object RuntimeIntegrityOverrideFeature {
             return emptyList()
         }
 
-        val reader = DexReader(dex, buf, stringIdsOff, typeIdsOff, protoIdsOff, methodIdsOff)
+        val reader = DexReader(dex, buf, stringIdsOff, typeIdsOff, protoIdsOff, methodIdsOff, classDefsOff)
+        reader.validateHeaderRanges(
+            typeIdsSize,
+            protoIdsSize,
+            methodIdsSize,
+            classDefsSize,
+        )
 
         var contextTypeIdx = -1
         var mapTypeIdx = -1
@@ -205,8 +215,14 @@ object RuntimeIntegrityOverrideFeature {
                 nativeMapProtos[protoIdx] = true
                 hasNativeProto = true
             } else if (paramsOff != 0 && returnTypeIdx == mapTypeIdx) {
+                if (paramsOff < 0 || paramsOff.toLong() + 4L > dex.size) {
+                    error("proto paramsOff out of bounds: $paramsOff")
+                }
                 val paramCount = buf.getInt(paramsOff)
                 if (paramCount == 1) {
+                    if (paramsOff.toLong() + 8L > dex.size) {
+                        error("proto params list truncated: $paramsOff")
+                    }
                     val paramTypeIdx = buf.getShort(paramsOff + 4).toInt() and 0xFFFF
                     if (paramTypeIdx == contextTypeIdx) {
                         contextMapProtos[protoIdx] = true
@@ -233,6 +249,13 @@ object RuntimeIntegrityOverrideFeature {
             val instanceFieldsSize = reader.readUleb128(cursor).also { cursor = reader.nextCursor }
             val directMethodsSize = reader.readUleb128(cursor).also { cursor = reader.nextCursor }
             val virtualMethodsSize = reader.readUleb128(cursor).also { cursor = reader.nextCursor }
+            if (staticFieldsSize < 0 || instanceFieldsSize < 0 || directMethodsSize < 0 ||
+                virtualMethodsSize < 0 ||
+                staticFieldsSize.toLong() + instanceFieldsSize.toLong() + directMethodsSize.toLong() +
+                virtualMethodsSize.toLong() > methodIdsSize.toLong() * 4L + 16L
+            ) {
+                error("Invalid DEX method/field count in class $i")
+            }
 
             repeat(staticFieldsSize + instanceFieldsSize) {
                 reader.skipUleb128(cursor).also { cursor = reader.nextCursor }
@@ -250,7 +273,7 @@ object RuntimeIntegrityOverrideFeature {
                     reader.skipUleb128(cursor).also { cursor = reader.nextCursor } // code_off
                     methodIdx += diff
                     if (methodIdx !in 0 until methodIdsSize) {
-                        return@repeat
+                        error("Invalid method_idx=$methodIdx in class $i")
                     }
                     val protoIdx = buf.getShort(methodIdsOff + methodIdx * 8 + 2).toInt() and 0xFFFF
                     if ((accessFlags and ACC_NATIVE) != 0 && nativeMapProtos[protoIdx]) {
@@ -292,17 +315,42 @@ object RuntimeIntegrityOverrideFeature {
         private val typeIdsOff: Int,
         private val protoIdsOff: Int,
         private val methodIdsOff: Int,
+        private val classDefsOff: Int,
     ) {
         var nextCursor: Int = 0
             private set
 
+        fun validateHeaderRanges(
+            typeIdsSize: Int,
+            protoIdsSize: Int,
+            methodIdsSize: Int,
+            classDefsSize: Int,
+        ) {
+            checkRange(stringIdsOff.toLong(), Long.MAX_VALUE / 4, 4, "stringIds")
+            checkRange(typeIdsOff.toLong(), typeIdsSize.toLong(), 4, "typeIds")
+            checkRange(protoIdsOff.toLong(), protoIdsSize.toLong(), 12, "protoIds")
+            checkRange(methodIdsOff.toLong(), methodIdsSize.toLong(), 8, "methodIds")
+            checkRange(classDefsOff.toLong(), classDefsSize.toLong(), 32, "classDefs")
+        }
+
+        private fun checkRange(offset: Long, count: Long, stride: Int, label: String) {
+            require(count in 0..dex.size.toLong() && offset >= 0L)
+            require(count == 0L || count <= (dex.size.toLong() - offset) / stride) {
+                "Out-of-bounds DEX $label table"
+            }
+        }
+
         fun readUleb128(offset: Int): Int {
+            require(offset in 0 until dex.size) { "uleb128 offset out of bounds: $offset" }
             var result = 0
             var shift = 0
             var pos = offset
             while (true) {
                 if (shift > 28) {
                     error("uleb128 exceeds 5 bytes at $offset")
+                }
+                if (pos >= dex.size) {
+                    error("truncated uleb128 at $offset")
                 }
                 val b = dex[pos++].toInt() and 0xFF
                 result = result or ((b and 0x7F) shl shift)
@@ -315,11 +363,12 @@ object RuntimeIntegrityOverrideFeature {
         }
 
         fun skipUleb128(offset: Int) {
+            require(offset in 0 until dex.size) { "uleb128 offset out of bounds: $offset" }
             var pos = offset
             var count = 0
             while (true) {
-                if (++count > 5) {
-                    error("uleb128 exceeds 5 bytes at $offset")
+                if (++count > 5 || pos >= dex.size) {
+                    error("invalid uleb128 at $offset")
                 }
                 if ((dex[pos++].toInt() and 0x80) == 0) {
                     nextCursor = pos
@@ -329,26 +378,42 @@ object RuntimeIntegrityOverrideFeature {
         }
 
         fun typeDescriptor(typeIdx: Int): String {
+            if (typeIdx !in 0 until stringTableTypeCount()) {
+                error("typeIdx out of bounds: $typeIdx")
+            }
             val strIdx = buf.getInt(typeIdsOff + typeIdx * 4)
             return stringAt(strIdx)
         }
 
         fun methodName(methodIdx: Int): String {
+            if (methodIdx < 0 || methodIdsOff.toLong() + methodIdx.toLong() * 8L + 8L > dex.size) {
+                error("methodIdx out of bounds: $methodIdx")
+            }
             val strIdx = buf.getInt(methodIdsOff + methodIdx * 8 + 4)
             return stringAt(strIdx)
         }
 
         private fun stringAt(strIdx: Int): String {
+            if (strIdx < 0 || strIdx >= stringCount()) {
+                error("string index out of bounds: $strIdx")
+            }
             var pos = buf.getInt(stringIdsOff + strIdx * 4)
+            if (pos < 0 || pos >= dex.size) {
+                error("string data offset out of bounds")
+            }
             // Skip UTF-16 code unit length prefix (ULEB128)
             while ((dex[pos++].toInt() and 0x80) != 0) {
-                // advance
+                if (pos >= dex.size) error("unterminated string length prefix")
             }
             val start = pos
-            while (dex[pos] != 0.toByte()) {
+            while (pos < dex.size && dex[pos] != 0.toByte()) {
                 pos++
             }
+            if (pos >= dex.size) error("unterminated string data")
             return String(dex, start, pos - start, StandardCharsets.UTF_8)
         }
+
+        private fun stringCount(): Int = buf.getInt(56)
+        private fun stringTableTypeCount(): Int = buf.getInt(64)
     }
 }

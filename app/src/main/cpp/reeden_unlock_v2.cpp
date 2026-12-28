@@ -14,9 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <mutex>
-#include <string>
 #include <vector>
 
 #define LOG_TAG "ReedenHook.Native"
@@ -61,7 +59,12 @@ struct ImageInfo {
     void *base = nullptr;
     size_t image_size = 0;
     std::vector<ExecutableSegment> executable_segments;
-    std::vector<ExecutableSegment> readable_segments;
+};
+
+struct Patch {
+    uint32_t *addr;
+    uint32_t original;
+    uint32_t patched;
 };
 
 struct LicenseStatusBypassSite {
@@ -87,6 +90,7 @@ using GetAddrInfoFn = int (*)(
 std::mutex g_mu;
 void *g_libapp_base = nullptr;
 size_t g_libapp_size = 0;
+std::vector<Patch> g_patches;
 
 std::atomic<bool> g_network_guard_enabled{true};
 std::atomic<bool> g_network_guard_installed{false};
@@ -96,11 +100,11 @@ void **g_getaddrinfo_slot = nullptr;
 GetAddrInfoFn g_real_getaddrinfo = nullptr;
 
 std::atomic<bool> g_icu_rtq_neutralized{false};
-constexpr uint32_t kIcuMovW0One = 0x52800020u;
-constexpr uint32_t kIcuRet = 0xD65F03C0u;
+uint32_t *g_icu_rtq_addr = nullptr;
+uint32_t g_icu_rtq_orig[2]{0, 0};
+bool g_icu_rtq_has_orig = false;
 
 std::atomic<bool> g_license_status_bypass_installed{false};
-std::atomic<bool> g_recovery_required{false};
 uintptr_t g_license_status_rva = 0;
 uintptr_t g_license_status_target_rva = 0;
 
@@ -157,30 +161,6 @@ T *dynamic_ptr(ElfW(Addr) value, ElfW(Addr) base) {
     return reinterpret_cast<T *>(static_cast<uintptr_t>(base) + raw);
 }
 
-int query_page_protection(const void *addr) {
-    const uintptr_t target = reinterpret_cast<uintptr_t>(addr);
-    std::ifstream maps("/proc/self/maps");
-    if (!maps.is_open()) {
-        return -1;
-    }
-    std::string line;
-    while (std::getline(maps, line)) {
-        unsigned long long start = 0;
-        unsigned long long end = 0;
-        char perms[5] = {0, 0, 0, 0, 0};
-        if (sscanf(line.c_str(), "%llx-%llx %4s", &start, &end, perms) == 3) {
-            if (target >= static_cast<uintptr_t>(start) && target < static_cast<uintptr_t>(end)) {
-                int prot = 0;
-                if (perms[0] == 'r') prot |= PROT_READ;
-                if (perms[1] == 'w') prot |= PROT_WRITE;
-                if (perms[2] == 'x') prot |= PROT_EXEC;
-                return prot;
-            }
-        }
-    }
-    return -1;
-}
-
 bool patch_pointer_slot(void **slot, void *replacement, void **original) {
     if (slot == nullptr || replacement == nullptr) {
         return false;
@@ -192,11 +172,6 @@ bool patch_pointer_slot(void **slot, void *replacement, void **original) {
         *original = *slot;
     }
 
-    const int original_prot = query_page_protection(slot);
-    if (original_prot < 0) {
-        LOGE("network guard query page prot failed slot=%p", slot);
-        return false;
-    }
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const uintptr_t start = reinterpret_cast<uintptr_t>(slot) & ~(page - 1);
     if (mprotect(reinterpret_cast<void *>(start), page, PROT_READ | PROT_WRITE) != 0) {
@@ -204,13 +179,7 @@ bool patch_pointer_slot(void **slot, void *replacement, void **original) {
         return false;
     }
     *slot = replacement;
-    __sync_synchronize();
-    const bool written = *slot == replacement;
-    if (mprotect(reinterpret_cast<void *>(start), page, original_prot) != 0) {
-        LOGE("network guard mprotect restore failed slot=%p prot=0x%x errno=%d", slot, original_prot, errno);
-        return false;
-    }
-    return written;
+    return *slot == replacement;
 }
 
 int hook_import_cb(struct dl_phdr_info *info, size_t, void *data) {
@@ -316,6 +285,7 @@ int hook_import_cb(struct dl_phdr_info *info, size_t, void *data) {
 
 int install_network_guard_locked() {
     g_network_guard_attempts.fetch_add(1);
+    g_network_guard_enabled.store(true);
     if (g_network_guard_installed.load()) {
         return 0;
     }
@@ -383,12 +353,6 @@ int find_lib_cb(struct dl_phdr_info *info, size_t, void *data) {
             out->image_size = end;
         }
 
-        if ((phdr.p_flags & PF_R) != 0 && phdr.p_filesz > 0 && phdr.p_filesz <= phdr.p_memsz) {
-            auto *rstart = reinterpret_cast<uint8_t *>(info->dlpi_addr + phdr.p_vaddr);
-            out->readable_segments.push_back(
-                ExecutableSegment{rstart, static_cast<size_t>(phdr.p_filesz)});
-        }
-
         if ((phdr.p_flags & PF_X) == 0 || phdr.p_memsz < 24) {
             continue;
         }
@@ -406,89 +370,38 @@ bool find_libapp(ImageInfo *out) {
 }
 
 bool set_page_permissions(void *addr, size_t len, int permissions) {
-    const long page_sz = sysconf(_SC_PAGESIZE);
-    if (page_sz <= 0) {
-        return false;
-    }
-    const size_t page = static_cast<size_t>(page_sz);
-    const uintptr_t begin = reinterpret_cast<uintptr_t>(addr);
-    if (len > SIZE_MAX - (begin & (page - 1))) {
-        return false;
-    }
-    const uintptr_t start = begin & ~(page - 1);
-    const uintptr_t end = (begin + len + page - 1) & ~(page - 1);
-    if (end <= start || mprotect(reinterpret_cast<void *>(start), end - start, permissions) != 0) {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~(page - 1);
+    const uintptr_t end =
+        (reinterpret_cast<uintptr_t>(addr) + len + page - 1) & ~(page - 1);
+    if (mprotect(reinterpret_cast<void *>(start), end - start, permissions) != 0) {
         LOGE("mprotect failed addr=%p permissions=0x%x errno=%d", addr, permissions, errno);
         return false;
     }
     return true;
 }
 
-bool write_words_verified(uint32_t *addr, const uint32_t *words, size_t count) {
-    const int original_prot = query_page_protection(addr);
-    if (original_prot < 0) {
-        LOGE("query page prot failed addr=%p", addr);
+bool patch_instruction(uint32_t *addr, uint32_t patched) {
+    const uint32_t original = *addr;
+    if (original == patched) {
+        return true;
+    }
+    if (!set_page_permissions(addr, sizeof(*addr), PROT_READ | PROT_WRITE | PROT_EXEC)) {
         return false;
     }
-    const int rw_prot = PROT_READ | PROT_WRITE | (original_prot & PROT_EXEC);
-    if (!set_page_permissions(addr, count * sizeof(uint32_t), rw_prot)) {
-        return false;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        addr[i] = words[i];
-    }
+
+    *addr = patched;
     __builtin___clear_cache(
         reinterpret_cast<char *>(addr),
-        reinterpret_cast<char *>(addr) + count * sizeof(uint32_t));
-    const bool perm_restored = set_page_permissions(addr, count * sizeof(uint32_t), original_prot);
-    bool values_match = true;
-    for (size_t i = 0; i < count; ++i) {
-        if (addr[i] != words[i]) {
-            values_match = false;
-        }
-    }
-    if (!values_match || !perm_restored) {
-        LOGE("write_words_verified failed addr=%p values_ok=%d perm_ok=%d", addr, values_match ? 1 : 0, perm_restored ? 1 : 0);
+        reinterpret_cast<char *>(addr) + sizeof(*addr));
+    set_page_permissions(addr, sizeof(*addr), PROT_READ | PROT_EXEC);
+
+    if (*addr != patched) {
+        LOGE("patch readback failed at %p wrote=0x%08x read=0x%08x", addr, patched, *addr);
         return false;
     }
+    g_patches.push_back(Patch{addr, original, patched});
     return true;
-}
-
-struct RestoreUnit {
-    uint32_t *addr;
-    uint32_t values[2];
-    size_t count;
-};
-
-std::vector<RestoreUnit> g_restore_units;
-
-void rollback_units_locked(std::vector<RestoreUnit> &units, size_t keep_from_index) {
-    for (size_t i = units.size(); i > keep_from_index; --i) {
-        RestoreUnit &unit = units[i - 1];
-        if (write_words_verified(unit.addr, unit.values, unit.count)) {
-            units.erase(units.begin() + static_cast<std::ptrdiff_t>(i - 1));
-        } else {
-            LOGE("restore unit failed addr=%p count=%zu (retained for recovery)", unit.addr, unit.count);
-            g_recovery_required.store(true);
-        }
-    }
-}
-
-bool has_snapshot_anchor(const ImageInfo &image) {
-    static const char kAnchor[] = "ace654289f5abc240509fc941453ebc5";
-    constexpr size_t kAnchorLen = sizeof(kAnchor) - 1;
-    for (const ExecutableSegment &seg : image.readable_segments) {
-        if (seg.size < kAnchorLen) {
-            continue;
-        }
-        const uint8_t *p = seg.start;
-        for (size_t i = 0; i <= seg.size - kAnchorLen; ++i) {
-            if (p[i] == static_cast<uint8_t>('a') && memcmp(p + i, kAnchor, kAnchorLen) == 0) {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 bool is_ldur_w_imm(uint32_t insn, uint32_t imm9) {
@@ -731,12 +644,7 @@ std::vector<PremiumStateReadSite> scan_premium_state_reads(const ImageInfo &imag
     return sites;
 }
 
-int prepare_premium_state_patches_locked(
-    const ImageInfo &image,
-    std::vector<uint32_t *> *loads_out,
-    uint32_t *best_offset_out,
-    size_t *best_count_out,
-    size_t *second_count_out) {
+int install_premium_state_override_locked(const ImageInfo &image) {
     const std::vector<PremiumStateReadSite> sites = scan_premium_state_reads(image);
     if (sites.empty()) {
         LOGE("premium state override scan failed: no field_27 reads");
@@ -779,151 +687,91 @@ int prepare_premium_state_patches_locked(
         return -2;
     }
 
+    size_t patched_count = 0;
     for (const PremiumStateReadSite &site : sites) {
         if (site.static_field_offset != best_offset) {
             continue;
         }
-        uint32_t reg_out = 0;
-        bool valid_ldur = false;
-        for (uint32_t obj_reg = 0; obj_reg < 31; ++obj_reg) {
-            if (is_premium_field_load(*site.load, obj_reg, &reg_out) &&
-                (0x52800400u | reg_out) == site.compressed_true) {
-                valid_ldur = true;
-                break;
-            }
+        if (!patch_instruction(site.load, site.compressed_true)) {
+            return -3;
         }
-        if (!valid_ldur) {
-            LOGE("premium state site has unexpected instruction 0x%08x at %p", *site.load, site.load);
-            return -4;
-        }
-        loads_out->push_back(site.load);
+        patched_count += 1;
     }
-    if (loads_out->size() < 32) {
-        return -2;
-    }
-    *best_offset_out = best_offset;
-    *best_count_out = best_count;
-    *second_count_out = second_count;
+    LOGI(
+        "premium state override installed field=0x%x reads=%zu second=%zu patches=%zu",
+        best_offset,
+        best_count,
+        second_count,
+        patched_count);
     return 0;
 }
 
-uint32_t *g_icu_rtq_ptr = nullptr;
-
-bool find_icu_rtq_locked(const char *library_path, uint32_t **code_out) {
-    if (g_icu_rtq_ptr != nullptr) {
-        *code_out = g_icu_rtq_ptr;
-        return true;
+int neutralize_icu_rtq_locked(const char *library_path) {
+    if (g_icu_rtq_neutralized.load()) {
+        return 0;
     }
     const char *target = (library_path != nullptr && library_path[0] != '\0')
         ? library_path
         : "libflutter_icu.so";
     void *handle = dlopen(target, RTLD_NOW);
+    if (handle == nullptr && target != library_path) {
+        LOGW("icu rt_q dlopen failed path=%s err=%s", target, dlerror());
+        return -1;
+    }
     if (handle == nullptr) {
         handle = dlopen("libflutter_icu.so", RTLD_NOW);
     }
     if (handle == nullptr) {
-        LOGW("icu rt_q dlopen failed: %s", dlerror());
-        return false;
+        LOGW("icu rt_q dlopen failed path=%s err=%s", target, dlerror());
+        return -1;
     }
     void *sym = dlsym(handle, "rt_q");
     if (sym == nullptr) {
         LOGW("icu rt_q symbol not found");
-        return false;
+        return -2;
     }
-    *code_out = reinterpret_cast<uint32_t *>(sym);
-    return true;
-}
-
-// Atomic transaction commit helper: writes all units (must not already be recorded),
-// appends them to g_restore_units on full success, or rolls back all on any failure.
-int commit_units_locked(std::vector<RestoreUnit> &&batch, int failure_code) {
-    if (g_recovery_required.load()) {
-        LOGE("refusing native transaction while recovery is incomplete");
-        return -20;
-    }
-    std::vector<RestoreUnit> applied;
-    applied.reserve(batch.size());
-    for (RestoreUnit &unit : batch) {
-        if (unit.count != 1 && unit.count != 2) {
-            return -20;
-        }
-    }
-    g_restore_units.reserve(g_restore_units.size() + batch.size());
-
-    std::vector<uint32_t> target_words;
-    target_words.reserve(batch.size() * 2);
-    for (const RestoreUnit &unit : batch) {
-        target_words.push_back(unit.values[0]);
-        if (unit.count == 2) {
-            target_words.push_back(unit.values[1]);
-        }
-    }
-
-    size_t tw = 0;
-    for (const RestoreUnit &unit : batch) {
-        uint32_t orig[2] = {unit.addr[0], unit.count == 2 ? unit.addr[1] : 0u};
-        applied.push_back(RestoreUnit{unit.addr, {orig[0], orig[1]}, unit.count});
-        const uint32_t *target_ptr = &target_words[tw];
-        tw += unit.count;
-        if (!write_words_verified(unit.addr, target_ptr, unit.count)) {
-            LOGE("transaction write failed at %p; rolling back %zu units (incl. current)", unit.addr, applied.size());
-            rollback_units_locked(applied, 0);
-            return failure_code;
-        }
-    }
-
-    if (g_recovery_required.load()) {
-        rollback_units_locked(applied, 0);
-        return -20;
-    }
-    for (const RestoreUnit &u : applied) {
-        g_restore_units.push_back(u);
-    }
-    return 0;
-}
-
-int neutralize_icu_locked(const char *library_path) {
-    if (g_recovery_required.load()) {
-        return -20;
-    }
-    if (g_icu_rtq_neutralized.load()) {
+    auto *code = reinterpret_cast<uint32_t *>(sym);
+    constexpr uint32_t kMovW0One = 0x52800020u;
+    constexpr uint32_t kRet = 0xD65F03C0u;
+    if (code[0] == kMovW0One && code[1] == kRet) {
+        g_icu_rtq_addr = code;
+        g_icu_rtq_neutralized.store(true);
+        LOGI("icu rt_q already neutralized addr=%p has_orig=%d", code, g_icu_rtq_has_orig ? 1 : 0);
         return 0;
     }
-    uint32_t *icu_code = nullptr;
-    if (!find_icu_rtq_locked(library_path, &icu_code)) {
-        return -11;
+    if (!set_page_permissions(code, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+        return -3;
     }
-    if (icu_code[0] == kIcuMovW0One && icu_code[1] == kIcuRet) {
-        LOGE("icu rt_q already modified by unknown source; refusing ownership");
-        return -12;
+    g_icu_rtq_orig[0] = code[0];
+    g_icu_rtq_orig[1] = code[1];
+    g_icu_rtq_has_orig = true;
+    code[0] = kMovW0One;
+    code[1] = kRet;
+    __builtin___clear_cache(
+        reinterpret_cast<char *>(code),
+        reinterpret_cast<char *>(code) + 8);
+    set_page_permissions(code, 8, PROT_READ | PROT_EXEC);
+    if (code[0] != kMovW0One || code[1] != kRet) {
+        LOGE("icu rt_q patch readback failed addr=%p", code);
+        return -4;
     }
-    std::vector<RestoreUnit> batch;
-    batch.push_back(RestoreUnit{icu_code, {kIcuMovW0One, kIcuRet}, 2});
-    const int rc = commit_units_locked(std::move(batch), -13);
-    if (rc != 0) {
-        return rc;
-    }
-    g_icu_rtq_ptr = icu_code;
+    g_icu_rtq_addr = code;
     g_icu_rtq_neutralized.store(true);
-    LOGI("icu rt_q neutralized atomically addr=%p", icu_code);
+    LOGI("icu rt_q neutralized addr=%p orig=0x%08x,0x%08x", code, g_icu_rtq_orig[0], g_icu_rtq_orig[1]);
     return 0;
 }
 
-int install_libapp_patches_locked() {
-    if (g_recovery_required.load()) {
-        return -20;
-    }
+int install_license_status_bypass_locked() {
     if (g_license_status_bypass_installed.load()) {
         return 0;
     }
     ImageInfo image;
     if (!find_libapp(&image)) {
+        LOGW("license status bypass: libapp.so not loaded yet");
         return -1;
     }
-    if (!has_snapshot_anchor(image)) {
-        LOGE("libapp.so snapshot baseline anchor missing (fail-closed)");
-        return -10;
-    }
+    g_libapp_base = image.base;
+    g_libapp_size = image.image_size;
 
     const std::vector<LicenseStatusBypassSite> sites = scan_license_status_sites(image);
     if (sites.size() != 1) {
@@ -931,103 +779,70 @@ int install_libapp_patches_locked() {
         return sites.empty() ? -2 : -3;
     }
     const LicenseStatusBypassSite &site = sites.front();
-    uint32_t branch_patched = 0;
-    if (!encode_unconditional_b(site.branch, site.valid_return, &branch_patched)) {
-        LOGE("license status bypass branch out of range");
+    uint32_t patched = 0;
+    if (!encode_unconditional_b(site.branch, site.valid_return, &patched)) {
+        LOGE(
+            "license status bypass branch out of range rva=0x%zx -> 0x%zx",
+            static_cast<size_t>(site.rva),
+            static_cast<size_t>(site.target_rva));
         return -4;
     }
-    if (!is_bl(*site.branch)) {
-        LOGE("license status site branch is not bl: 0x%08x", *site.branch);
+    if (!patch_instruction(site.branch, patched)) {
         return -5;
     }
-
-    std::vector<uint32_t *> loads;
-    loads.reserve(256);
-    uint32_t best_offset = 0;
-    size_t best_count = 0;
-    size_t second_count = 0;
-    const int premium_rc = prepare_premium_state_patches_locked(
-        image, &loads, &best_offset, &best_count, &second_count);
-    if (premium_rc != 0) {
+    const int premium_state_code = install_premium_state_override_locked(image);
+    if (premium_state_code != 0) {
         return -6;
     }
-
-    std::vector<RestoreUnit> batch;
-    batch.reserve(loads.size() + 1);
-    for (uint32_t *load : loads) {
-        const uint32_t patched_word = 0x52800400u | (*load & 0x1Fu);
-        batch.push_back(RestoreUnit{load, {patched_word, 0}, 1});
-    }
-    batch.push_back(RestoreUnit{site.branch, {branch_patched, 0}, 1});
-
-    const int rc = commit_units_locked(std::move(batch), -7);
-    if (rc != 0) {
-        return rc;
-    }
-    g_libapp_base = image.base;
-    g_libapp_size = image.image_size;
     g_license_status_rva = site.rva;
     g_license_status_target_rva = site.target_rva;
     g_license_status_bypass_installed.store(true);
     LOGI(
-        "libapp bypass installed branch=0x%zx->0x%zx field=0x%x reads=%zu second=%zu total_committed=%zu icu=%d",
+        "license status bypass installed rva=0x%zx -> 0x%zx insn=0x%08x rets=%zu",
         static_cast<size_t>(site.rva),
         static_cast<size_t>(site.target_rva),
-        best_offset,
-        best_count,
-        second_count,
-        g_restore_units.size(),
-        g_icu_rtq_neutralized.load() ? 1 : 0);
+        patched,
+        site.return_count);
     return 0;
 }
 
 void do_uninstall_locked() {
-    rollback_units_locked(g_restore_units, 0);
-    const bool icu_still_patched = g_icu_rtq_neutralized.load() && g_icu_rtq_ptr != nullptr &&
-        g_icu_rtq_ptr[0] == kIcuMovW0One && g_icu_rtq_ptr[1] == kIcuRet;
-    g_icu_rtq_neutralized.store(icu_still_patched);
-    if (g_restore_units.empty()) {
-        g_license_status_bypass_installed.store(false);
-        g_recovery_required.store(false);
-        g_license_status_rva = 0;
-        g_license_status_target_rva = 0;
-        LOGI("uninstall completed; all native instructions restored");
-    } else {
-        g_recovery_required.store(true);
-        LOGE("uninstall incomplete: pending_restore=%zu", g_restore_units.size());
+    for (auto it = g_patches.rbegin(); it != g_patches.rend(); ++it) {
+        const Patch &patch = *it;
+        if (!set_page_permissions(
+                patch.addr,
+                sizeof(*patch.addr),
+                PROT_READ | PROT_WRITE | PROT_EXEC)) {
+            continue;
+        }
+        *patch.addr = patch.original;
+        __builtin___clear_cache(
+            reinterpret_cast<char *>(patch.addr),
+            reinterpret_cast<char *>(patch.addr) + sizeof(*patch.addr));
+        set_page_permissions(patch.addr, sizeof(*patch.addr), PROT_READ | PROT_EXEC);
     }
-}
-
-std::string premium_status_locked() {
-    char buf[320];
-    snprintf(
-        buf,
-        sizeof(buf),
-        "mode=%s bypass_installed=%d icu_neutralized=%d recovery_required=%d pending_restore=%zu "
-        "base=%p site=0x%zx->0x%zx",
-        kMode,
-        g_license_status_bypass_installed.load() ? 1 : 0,
-        g_icu_rtq_neutralized.load() ? 1 : 0,
-        g_recovery_required.load() ? 1 : 0,
-        g_restore_units.size(),
-        g_libapp_base,
-        static_cast<size_t>(g_license_status_rva),
-        static_cast<size_t>(g_license_status_target_rva));
-    return std::string(buf);
-}
-
-std::string network_status_locked() {
-    char buf[320];
-    snprintf(
-        buf,
-        sizeof(buf),
-        "mode=flutter_getaddrinfo_block installed=%d enabled=%d attempts=%d hits=%d slot=%p",
-        g_network_guard_installed.load() ? 1 : 0,
-        g_network_guard_enabled.load() ? 1 : 0,
-        g_network_guard_attempts.load(),
-        g_network_guard_hits.load(),
-        g_getaddrinfo_slot);
-    return std::string(buf);
+    g_patches.clear();
+    g_license_status_rva = 0;
+    g_license_status_target_rva = 0;
+    g_license_status_bypass_installed.store(false);
+    if (g_icu_rtq_neutralized.load() && g_icu_rtq_addr != nullptr) {
+        if (g_icu_rtq_has_orig &&
+            set_page_permissions(g_icu_rtq_addr, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+            g_icu_rtq_addr[0] = g_icu_rtq_orig[0];
+            g_icu_rtq_addr[1] = g_icu_rtq_orig[1];
+            __builtin___clear_cache(
+                reinterpret_cast<char *>(g_icu_rtq_addr),
+                reinterpret_cast<char *>(g_icu_rtq_addr) + 8);
+            set_page_permissions(g_icu_rtq_addr, 8, PROT_READ | PROT_EXEC);
+            g_icu_rtq_has_orig = false;
+            g_icu_rtq_orig[0] = 0;
+            g_icu_rtq_orig[1] = 0;
+        } else if (!g_icu_rtq_has_orig) {
+            LOGW("icu rt_q restore skipped: original instructions were not captured");
+        }
+        g_icu_rtq_neutralized.store(false);
+    }
+    LOGI("uninstalled and restored patches");
 }
 
 }  // namespace
@@ -1037,15 +852,14 @@ Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeInstallLic
     JNIEnv *,
     jclass) {
     std::lock_guard<std::mutex> lock(g_mu);
-    return install_libapp_patches_locked();
+    return install_license_status_bypass_locked();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeIsLicenseStatusBypassInstalled(
     JNIEnv *,
     jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    return (g_license_status_bypass_installed.load() && !g_recovery_required.load()) ? JNI_TRUE : JNI_FALSE;
+    return g_license_status_bypass_installed.load() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1060,9 +874,21 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_xiyunmn_reedenhook_feature_premium_NativePremiumUnlock_nativeStatus(
     JNIEnv *env,
     jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    const std::string text = premium_status_locked();
-    return env->NewStringUTF(text.c_str());
+    char buf[320];
+    snprintf(
+        buf,
+        sizeof(buf),
+        "mode=%s bypass_installed=%d icu_neutralized=%d base=%p size=0x%zx "
+        "site=0x%zx->0x%zx patches=%zu",
+        kMode,
+        g_license_status_bypass_installed.load() ? 1 : 0,
+        g_icu_rtq_neutralized.load() ? 1 : 0,
+        g_libapp_base,
+        g_libapp_size,
+        static_cast<size_t>(g_license_status_rva),
+        static_cast<size_t>(g_license_status_target_rva),
+        g_patches.size());
+    return env->NewStringUTF(buf);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -1080,7 +906,7 @@ Java_com_xiyunmn_reedenhook_feature_premium_NativeNetworkGuard_nativeNeutralizeI
     jstring library_path) {
     std::lock_guard<std::mutex> lock(g_mu);
     const char *raw = library_path ? env->GetStringUTFChars(library_path, nullptr) : nullptr;
-    const int rc = neutralize_icu_locked(raw);
+    const int rc = neutralize_icu_rtq_locked(raw);
     if (raw != nullptr) {
         env->ReleaseStringUTFChars(library_path, raw);
     }
@@ -1111,9 +937,19 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_xiyunmn_reedenhook_feature_premium_NativeNetworkGuard_nativeStatus(
     JNIEnv *env,
     jclass) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    const std::string text = network_status_locked();
-    return env->NewStringUTF(text.c_str());
+    char buf[320];
+    snprintf(
+        buf,
+        sizeof(buf),
+        "mode=flutter_getaddrinfo_block installed=%d enabled=%d attempts=%d "
+        "hits=%d slot=%p real=%p",
+        g_network_guard_installed.load() ? 1 : 0,
+        g_network_guard_enabled.load() ? 1 : 0,
+        g_network_guard_attempts.load(),
+        g_network_guard_hits.load(),
+        g_getaddrinfo_slot,
+        reinterpret_cast<void *>(g_real_getaddrinfo));
+    return env->NewStringUTF(buf);
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {

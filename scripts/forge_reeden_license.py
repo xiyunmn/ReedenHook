@@ -393,8 +393,6 @@ def main() -> int:
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.resolve() == input_path.resolve():
-        raise SystemExit("refusing to overwrite the input Hive file in place; choose a separate --output path")
     output_path.write_bytes(data + b"".join(frame for _, frame in frames_to_add))
 
     forged_data = output_path.read_bytes()

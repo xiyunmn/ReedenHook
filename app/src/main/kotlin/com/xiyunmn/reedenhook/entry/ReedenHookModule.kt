@@ -6,6 +6,7 @@ import com.xiyunmn.reedenhook.feature.premium.NetworkLicenseOverrideFeature
 import com.xiyunmn.reedenhook.host.HostAot
 import com.xiyunmn.reedenhook.host.HostPackages
 import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
@@ -17,6 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class ReedenHookModule : XposedModule() {
     private var processName: String = ""
+    private var hostClassLoader: ClassLoader? = null
+    private var hostApkPaths: List<String> = emptyList()
     private val installed = AtomicBoolean(false)
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
@@ -62,6 +65,9 @@ class ReedenHookModule : XposedModule() {
             appInfo.sourceDir?.let(::add)
             appInfo.splitSourceDirs?.forEach(::add)
         }
+        hostClassLoader = param.classLoader
+        hostApkPaths = apkPaths
+
         HookApi.i(
             "Target ready: package=${param.packageName}, process=$processName, " +
                 "classLoader=${param.classLoader}, dartBaseline=${HostAot.DART_VERSION}",
@@ -71,10 +77,36 @@ class ReedenHookModule : XposedModule() {
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
         HookApi.i(
-            "Hot reload rejected (restart host process to apply module updates): " +
-                "process=${HostPackages.processLabel(processName)}",
+            "Hot reload requested: process=${HostPackages.processLabel(processName)}, " +
+                "installed=${installed.get()}",
         )
-        return false
+        NetworkLicenseOverrideFeature.onHotReloading()
+        installed.set(false)
+        HookApi.detach(this)
+        return true
+    }
+
+    override fun onHotReloaded(param: HotReloadedParam) {
+        HookApi.attach(this)
+        processName = param.processName
+        HookApi.i(
+            "Hot reloaded: process=${HostPackages.processLabel(processName)}, " +
+                "oldHandles=${param.oldHookHandles.size}",
+        )
+        if (HostPackages.isMainProcess(processName) && installed.compareAndSet(false, true)) {
+            val classLoader = hostClassLoader ?: ReedenHookModule::class.java.classLoader
+            if (classLoader == null) {
+                HookApi.e("Hot reload skipped: missing classLoader")
+            } else {
+                NetworkLicenseOverrideFeature.installAfterHotReload(
+                    this,
+                    classLoader,
+                    hostApkPaths,
+                    processName,
+                    param.oldHookHandles,
+                )
+            }
+        }
     }
 
     private companion object {

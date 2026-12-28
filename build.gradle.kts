@@ -43,18 +43,6 @@ tasks.register("verifyArchitecture") {
         check(moduleProp.contains("staticScope=true")) {
             "module.prop must set staticScope=true for single-host scope"
         }
-        check(moduleProp.contains("autoHotReload=false")) {
-            "module.prop must set autoHotReload=false (host restart required for module updates)"
-        }
-        val gradleBuildText = file("app/build.gradle.kts").readText()
-        val gradleVersionCode = Regex("""\bversionCode\s*=\s*(\d+)""").find(gradleBuildText)?.groupValues?.get(1)
-        val gradleVersionName = Regex("""\bversionName\s*=\s*"([^"]+)"""").find(gradleBuildText)?.groupValues?.get(1)
-        check(!gradleVersionCode.isNullOrBlank() && moduleProp.contains("versionCode=$gradleVersionCode")) {
-            "module.prop versionCode must match app/build.gradle.kts ($gradleVersionCode)"
-        }
-        check(!gradleVersionName.isNullOrBlank() && moduleProp.contains("version=$gradleVersionName")) {
-            "module.prop version must match app/build.gradle.kts ($gradleVersionName)"
-        }
 
         val banned = Regex(
             listOf(

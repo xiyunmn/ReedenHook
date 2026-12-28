@@ -108,13 +108,4 @@ object HookApi {
         }
     }
 
-    fun hookReturnConstant(
-        module: XposedModule,
-        executable: Executable?,
-        feature: String,
-        value: Any?,
-        id: String? = feature,
-    ): Boolean {
-        return interceptProtective(module, executable, feature, id) { value }
-    }
 }

@@ -2,7 +2,7 @@ package com.xiyunmn.reedenhook.feature.premium
 
 import android.app.Application
 import android.content.Context
-import android.os.FileObserver
+import android.system.Os
 import dalvik.system.BaseDexClassLoader
 import com.xiyunmn.reedenhook.core.HookApi
 import com.xiyunmn.reedenhook.host.HostAot
@@ -12,7 +12,6 @@ import io.github.libxposed.api.XposedModule
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.OutputStream
 import java.lang.reflect.Modifier
 import java.net.HttpURLConnection
@@ -23,13 +22,15 @@ import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.Locale
 import java.util.WeakHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -49,41 +50,64 @@ object NetworkLicenseOverrideFeature {
     private const val DEVICE_ID_FALLBACK = "dev-8f4a92c17e03"
     private const val HIVE_SETTINGS_RELATIVE_PATH = "databases/settings.hive"
     private const val HIVE_SETTINGS_FILE_NAME = "settings.hive"
-    private const val HIVE_TEMP_FILE_NAME = "settings.hive.tmp"
-    private const val HIVE_STRING_TYPE = 0x04
-    private const val HIVE_INT_TYPE = 0x01
-    private const val HIVE_KEY_STRING_TYPE = 0x01
-    private const val LOCAL_REPAIR_MIN_INTERVAL_MS = 200L
-    private const val LOCAL_POLL_INTERVAL_MS = 2_500L
-    private const val LOCAL_WATCH_MASK =
-        FileObserver.CLOSE_WRITE or
-            FileObserver.CREATE or
-            FileObserver.DELETE or
-            FileObserver.MOVED_TO or
-            FileObserver.MODIFY or
-            FileObserver.DELETE_SELF or
-            FileObserver.MOVE_SELF
+    private const val HIVE_SETTINGS_LOCK_NAME = "settings.lock"
+    private const val HIVE_SETTINGS_COMPACT_NAME = "settings.hivec"
+    private const val MAX_LOGGED_HIVE_SKIP_REPEAT = 10
     private val HIVE_KEY = hex("776a733c707a7b3c6b676b3956554c32737d6b00000000000000000000000000")
-    private val CRC32_TABLE = buildCrc32Table()
-    private val HIVE_KEY_CRC = hiveCrc32(MessageDigest.getInstance("SHA-256").digest(HIVE_KEY), 0)
+    private val hiveCipher = HiveCacheFile.HiveCipher(
+        key = HIVE_KEY,
+        targetKeys = setOf(
+            "license",
+            "license_key",
+            "license.email",
+            "license.lastCheckOkTime",
+            "license.lastCheckFailedCount",
+            "license.accessToken",
+        ),
+        targetValidators = mapOf(
+            "license" to { plain ->
+                val value = HiveCacheFile.HiveCipher.decodeString(plain)
+                value.contains(""""valid":true""") &&
+                    value.contains(""""licenseKey":"${HostAot.FORGE_LICENSE_KEY}"""") &&
+                    value.contains(""""token":"$TOKEN"""") &&
+                    value.contains(""""tokenReceivedAt":""")
+            },
+            "license_key" to { plain ->
+                HiveCacheFile.HiveCipher.decodeString(plain) == HostAot.FORGE_LICENSE_KEY
+            },
+            "license.email" to { plain ->
+                HiveCacheFile.HiveCipher.decodeString(plain) == HostAot.FORGE_EMAIL
+            },
+            "license.lastCheckFailedCount" to { plain ->
+                HiveCacheFile.HiveCipher.decodeInt(plain) == 0L
+            },
+            "license.lastCheckOkTime" to { plain ->
+                HiveCacheFile.HiveCipher.decodeInt(plain) > 0L
+            },
+            "license.accessToken" to { plain ->
+                HiveCacheFile.HiveCipher.decodeString(plain) == TOKEN
+            },
+        ),
+    )
     private val installed = AtomicBoolean(false)
     private val urlHits = AtomicInteger(0)
     private val responseHits = AtomicInteger(0)
-    private val localRepairLock = Any()
-    private val localGuardianStarted = AtomicBoolean(false)
+    private val lifecycleLock = Any()
+    private val lifecycleGeneration = AtomicInteger(0)
+    private val stopSignal = AtomicReference(CountDownLatch(1))
     private val localRepairChecks = AtomicInteger(0)
     private val localRepairWrites = AtomicInteger(0)
-    private val localRepairSkips = AtomicInteger(0)
     private val networkGuardStarted = AtomicBoolean(false)
+    private val localGuardianStarted = AtomicBoolean(false)
     private val integrityOverrideReady = AtomicBoolean(false)
     private val localLicenseReady = AtomicBoolean(false)
     private val orchestratorLock = Any()
-    private val tokenBypassLock = Any()
-    private val tokenBypassGeneration = AtomicInteger(0)
-    private var localLastRepairAt = 0L
+    @Volatile
+    private var hiveInspectionStopped = false
+    private var lastLoggedHiveSkip: String? = null
+    private var lastHiveSkipLogCount = 0
     @Volatile
     private var orchestratorState = OrchestratorState.PRIMARY_START
-    private var localObserver: FileObserver? = null
     private val targetConnections = Collections.synchronizedMap(WeakHashMap<Any, String>())
     private val requestBodies = Collections.synchronizedMap(WeakHashMap<Any, ByteArrayOutputStream>())
     private val targetHosts = setOf(
@@ -112,49 +136,10 @@ object NetworkLicenseOverrideFeature {
         installLocalLicenseRepairHooks(module)
         installUrlHooks(module)
         installConnectionHooks(module, classLoader)
-        installTokenStatusBypassAsync(findNativeLibraryPath(classLoader, HostAot.LIB_FLUTTER_ICU_NAME))
-    }
-
-    fun installAfterHotReload(
-        module: XposedModule,
-        classLoader: ClassLoader,
-        apkPaths: List<String>,
-        processName: String,
-        oldHandles: Collection<XposedInterface.HookHandle>,
-    ) {
-        HookApi.i(
-            "NetworkLicenseOverrideFeature.installAfterHotReload process=${HostPackages.processLabel(processName)}, " +
-                "oldHandles=${oldHandles.size}",
-            TAG,
-        )
-        installed.set(false)
-        install(module, classLoader, apkPaths, processName)
-    }
-
-    fun onHotReloading() {
-        HookApi.i(
-            "NetworkLicenseOverrideFeature.onHotReloading cleanup " +
-                "urlHits=${urlHits.get()} responseHits=${responseHits.get()} " +
-                "localChecks=${localRepairChecks.get()} localWrites=${localRepairWrites.get()}",
-            TAG,
-        )
-        installed.set(false)
-        targetConnections.clear()
-        requestBodies.clear()
-        runCatching { localObserver?.stopWatching() }
-        localObserver = null
-        localGuardianStarted.set(false)
-        networkGuardStarted.set(false)
-        integrityOverrideReady.set(false)
-        localLicenseReady.set(false)
-        synchronized(tokenBypassLock) {
-            tokenBypassGeneration.incrementAndGet()
-            NativeNetworkGuard.setEnabled(false)
-            NativePremiumUnlock.uninstall()
-        }
-        transitionTo(OrchestratorState.PRIMARY_START, "hotReload.cleanup")
-        synchronized(localRepairLock) {
-            localLastRepairAt = 0L
+        if (integrityOverrideReady.get()) {
+            installTokenStatusBypassAsync(findNativeLibraryPath(classLoader, HostAot.LIB_FLUTTER_ICU_NAME))
+        } else {
+            HookApi.w("Skipping native code patches because Java runtime integrity target was not uniquely resolved", TAG)
         }
     }
 
@@ -187,61 +172,68 @@ object NetworkLicenseOverrideFeature {
     }
 
     private fun installTokenStatusBypassAsync(icuLibraryPath: String?) {
-        val generation = synchronized(tokenBypassLock) {
+        // Neutralize ICU integrity reporting before Dart FFI resolves rt_q.
+        val icuCode = NativeNetworkGuard.neutralizeIcuRtq(icuLibraryPath)
+        if (icuCode != 0) {
+            HookApi.e("Aborting native license bypass because icu rt_q neutralize failed code=$icuCode", TAG)
+            return
+        }
+        val generation: Int
+        val latch: CountDownLatch
+        synchronized(lifecycleLock) {
             if (!installed.get()) {
                 return
             }
-            val rtqCode = NativeNetworkGuard.neutralizeIcuRtq(icuLibraryPath)
-            if (rtqCode != 0) {
-                HookApi.e("Aborting license status bypass because icu rt_q neutralize failed code=$rtqCode", TAG)
-                return
-            }
-            tokenBypassGeneration.incrementAndGet()
+            generation = lifecycleGeneration.get()
+            latch = stopSignal.get()
         }
         Thread(
             {
-                val delays = longArrayOf(0L, 40L, 60L, 100L, 150L, 250L, 500L, 1_000L, 2_000L, 4_000L)
+                val delays = longArrayOf(0L, 40L, 60L, 100L, 150L, 250L, 500L, 1_000L, 2_000L, 4_000L, 8_000L)
                 delays.forEachIndexed { index, delayMs ->
-                    if (delayMs > 0) {
-                        runCatching { Thread.sleep(delayMs) }
-                    }
-                    if (generation != tokenBypassGeneration.get()) {
-                        HookApi.i("license status bypass cancelled generation=$generation", TAG)
+                    if (delayMs > 0L && latch.await(delayMs, TimeUnit.MILLISECONDS)) {
                         return@Thread
                     }
-                    if (!isLibLoaded(HostAot.LIB_APP)) {
-                        return@forEachIndexed
-                    }
-                    val (cancelled, code, active) = synchronized(tokenBypassLock) {
-                        if (generation != tokenBypassGeneration.get() || !installed.get()) {
-                            Triple(true, -1, false)
-                        } else {
-                            val rc = NativePremiumUnlock.installLicenseStatusBypass()
-                            Triple(false, rc, rc == 0 || NativePremiumUnlock.isLicenseStatusBypassInstalled())
+                    var shouldContinue = true
+                    synchronized(lifecycleLock) {
+                        if (!installed.get() || lifecycleGeneration.get() != generation) {
+                            return@Thread
+                        }
+                        if (!isLibLoaded(HostAot.LIB_APP)) {
+                            return@synchronized
+                        }
+                        val rc = NativePremiumUnlock.installLicenseStatusBypass()
+                        if (rc == 0 || NativePremiumUnlock.isLicenseStatusBypassInstalled()) {
+                            HookApi.i(
+                                "license status bypass active attempt=$index code=$rc " +
+                                    "status=${NativePremiumUnlock.status()}",
+                                TAG,
+                            )
+                            refreshOrchestratorState("tokenBypass.attempt.$index")
+                            shouldContinue = false
+                        } else if (rc == -10 || rc == -2 || rc == -3 || rc == -12 || rc == -20) {
+                            HookApi.w("license status bypass aborted (fail-closed) code=$rc; reverting partial native state", TAG)
+                            NativePremiumUnlock.uninstall()
+                            shouldContinue = false
+                        } else if (index % 2 == 0) {
+                            HookApi.w("license status bypass pending attempt=$index code=$rc", TAG)
                         }
                     }
-                    if (cancelled) {
-                        HookApi.i("license status bypass cancelled generation=$generation", TAG)
+                    if (!shouldContinue) {
                         return@Thread
                     }
-                    if (active) {
-                        HookApi.i(
-                            "license status bypass active attempt=$index code=$code status=${NativePremiumUnlock.status()}",
-                            TAG,
-                        )
-                        refreshOrchestratorState("tokenBypass.attempt.$index")
-                        return@Thread
-                    }
-                    HookApi.w("license status bypass failed attempt=$index code=$code", TAG)
                 }
-                HookApi.e("license status bypass exhausted without install", TAG)
+                if (!NativePremiumUnlock.isLicenseStatusBypassInstalled()) {
+                    NativePremiumUnlock.uninstall()
+                }
+                HookApi.w("license status bypass finished retries without install", TAG)
             },
+            "reeden-cache-init",
         ).apply {
             isDaemon = true
             start()
         }
     }
-
     private fun installLocalLicenseRepairHooks(module: XposedModule) {
         HookApi.interceptProtective(
             module = module,
@@ -271,238 +263,231 @@ object NetworkLicenseOverrideFeature {
 
     private fun startLocalLicenseGuardian(context: Context?, reason: String) {
         val appContext = context?.applicationContext ?: context
-        if (appContext == null || appContext.packageName != HostPackages.TARGET) {
+        if (appContext == null || appContext.packageName != HostPackages.TARGET || !installed.get()) {
             return
         }
 
-        cleanupTempArtifacts(appContext)
-        startNativeNetworkGuard(reason)
-        handleLocalLicenseCheck(appContext, "$reason.immediate")
-        if (!localGuardianStarted.compareAndSet(false, true)) {
-            return
-        }
-
-        installHiveObserver(appContext)
-        Thread(
-            {
-                val earlyDelays = longArrayOf(250L, 500L, 1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
-                earlyDelays.forEachIndexed { index, delayMs ->
-                    runCatching { Thread.sleep(delayMs) }
-                    if (!NativeNetworkGuard.isInstalled()) {
-                        startNativeNetworkGuard("guardian.early.$index.${delayMs}ms")
-                    }
-                    handleLocalLicenseCheck(appContext, "guardian.early.$index.${delayMs}ms")
+        synchronized(lifecycleLock) {
+            if (!installed.get()) {
+                return
+            }
+            startNativeNetworkGuardLocked(reason)
+            checkLocalLicenseCacheLocked(appContext, "$reason.immediate")
+            if (localGuardianStarted.compareAndSet(false, true)) {
+                val generation = lifecycleGeneration.get()
+                val latch = stopSignal.get()
+                Thread(
+                    {
+                        // Bounded startup checks only; stops permanently as soon as the host opens the box.
+                        val earlyDelays = longArrayOf(250L, 500L, 1_000L, 2_000L, 4_000L)
+                        earlyDelays.forEachIndexed { index, delayMs ->
+                            if (latch.await(delayMs, TimeUnit.MILLISECONDS)) {
+                                return@Thread
+                            }
+                            synchronized(lifecycleLock) {
+                                if (!installed.get() || lifecycleGeneration.get() != generation ||
+                                    hiveInspectionStopped
+                                ) {
+                                    return@Thread
+                                }
+                                startNativeNetworkGuardLocked("guardian.early.$index")
+                                checkLocalLicenseCacheLocked(appContext, "guardian.early.$index.${delayMs}ms")
+                            }
+                        }
+                    },
+                    "reeden-cache-check",
+                ).apply {
+                    isDaemon = true
+                    start()
                 }
-                while (localGuardianStarted.get()) {
-                    runCatching { Thread.sleep(LOCAL_POLL_INTERVAL_MS) }
-                    if (!NativeNetworkGuard.isInstalled()) {
-                        startNativeNetworkGuard("guardian.poll")
-                    }
-                    handleLocalLicenseCheck(appContext, "guardian.poll")
-                }
-            },
-        ).apply {
-            isDaemon = true
-            start()
+                HookApi.i("local license cache guard started path=${hiveFileFor(appContext).absolutePath}", TAG)
+            }
         }
-        HookApi.i("local license cache guard started path=${hiveFileFor(appContext).absolutePath}", TAG)
     }
 
     private fun startNativeNetworkGuard(reason: String) {
-        if (NativeNetworkGuard.isInstalled()) {
-            onNetworkGuardReady(reason)
+        synchronized(lifecycleLock) {
+            if (installed.get()) {
+                startNativeNetworkGuardLocked(reason)
+            }
+        }
+    }
+
+    private fun startNativeNetworkGuardLocked(reason: String) {
+        if (!installed.get() || NativeNetworkGuard.isInstalled()) {
+            if (NativeNetworkGuard.isInstalled()) {
+                onNetworkGuardReady(reason)
+            }
             return
         }
+        NativeNetworkGuard.setEnabled(true)
         if (!networkGuardStarted.compareAndSet(false, true)) {
             val code = NativeNetworkGuard.install("$reason.retry")
-            if (code != -1 && code != -3) {
-                networkGuardStarted.set(NativeNetworkGuard.isInstalled())
-            }
             if (code == 0 || NativeNetworkGuard.isInstalled()) {
                 onNetworkGuardReady("$reason.retry")
             }
             return
         }
+        val generation = lifecycleGeneration.get()
+        val latch = stopSignal.get()
         Thread(
             {
                 val attempts = longArrayOf(0L, 120L, 300L, 700L, 1_500L, 3_000L, 6_000L, 10_000L)
                 attempts.forEachIndexed { index, delayMs ->
-                    if (delayMs > 0) {
-                        runCatching { Thread.sleep(delayMs) }
-                    }
-                    if (!installed.get()) {
+                    if (delayMs > 0L && latch.await(delayMs, TimeUnit.MILLISECONDS)) {
                         return@Thread
                     }
-                    val code = NativeNetworkGuard.install("$reason.native.$index")
-                    if (code == 0 || NativeNetworkGuard.isInstalled()) {
-                        onNetworkGuardReady("$reason.native.$index")
-                        return@Thread
+                    synchronized(lifecycleLock) {
+                        if (!installed.get() || lifecycleGeneration.get() != generation) {
+                            return@Thread
+                        }
+                        val code = NativeNetworkGuard.install("$reason.native.$index")
+                        if (code == 0 || NativeNetworkGuard.isInstalled()) {
+                            onNetworkGuardReady("$reason.native.$index")
+                            return@Thread
+                        }
                     }
                 }
                 networkGuardStarted.set(false)
-                HookApi.w("NativeNetworkGuard not installed after retries status=${NativeNetworkGuard.status()}", TAG)
+                HookApi.w("NativeNetworkGuard not installed after bounded retries", TAG)
             },
+            "reeden-net-init",
         ).apply {
             isDaemon = true
             start()
         }
     }
 
-    private fun installHiveObserver(context: Context) {
-        val hiveFile = hiveFileFor(context)
-        val parent = hiveFile.parentFile ?: return
-        if (!parent.exists() && !parent.mkdirs()) {
-            HookApi.w("local license observer skipped: cannot create ${parent.absolutePath}", TAG)
+    /**
+     * Returns true if Hive must no longer be inspected/written (host opened box, compaction pending, or read failed fatally).
+     */
+    private fun isHostHiveOpen(hiveFile: File): Boolean {
+        val parent = hiveFile.parentFile ?: return true
+        val compactionFile = File(parent, HIVE_SETTINGS_COMPACT_NAME)
+        if (compactionFile.exists()) {
+            return true
+        }
+        val fdDir = File("/proc/self/fd")
+        val entries = fdDir.listFiles() ?: return true
+        for (entry in entries) {
+            val target = runCatching { Os.readlink(entry.absolutePath) }.getOrNull() ?: continue
+            if (target.endsWith(" (deleted)")) {
+                continue
+            }
+            if (!target.endsWith("/$HIVE_SETTINGS_FILE_NAME") && !target.endsWith("/$HIVE_SETTINGS_LOCK_NAME")) {
+                continue
+            }
+            val targetFile = File(target)
+            val sameParent = runCatching {
+                targetFile.parentFile?.canonicalFile == parent.canonicalFile
+            }.getOrDefault(false)
+            if (sameParent) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun checkLocalLicenseCacheLocked(context: Context, reason: String) {
+        if (hiveInspectionStopped || !installed.get()) {
             return
         }
-        @Suppress("DEPRECATION")
-        val observer = object : FileObserver(parent.absolutePath, LOCAL_WATCH_MASK) {
-            override fun onEvent(event: Int, path: String?) {
-                if (path != null && path != HIVE_SETTINGS_FILE_NAME) {
-                    return
-                }
-                if ((event and LOCAL_WATCH_MASK) == 0) {
-                    return
-                }
-                handleLocalLicenseCheck(context, "FileObserver.event=0x${event.toString(16)}")
-            }
+        localRepairChecks.incrementAndGet()
+        val hiveFile = hiveFileFor(context)
+        if (isHostHiveOpen(hiveFile)) {
+            hiveInspectionStopped = true
+            logHiveSkipThrottled("host_box_open", reason, true)
+            return
         }
-        localObserver = observer
-        runCatching { observer.startWatching() }
-            .onSuccess { HookApi.i("local license observer started dir=${parent.absolutePath}", TAG) }
-            .onFailure { HookApi.w("local license observer failed: ${it.message}", TAG) }
+        val result = repairLocalLicenseLocked(hiveFile, reason)
+        handlePrimaryLicenseResult(result)
     }
 
-    private fun handleLocalLicenseCheck(context: Context?, reason: String) {
-        val appContext = context?.applicationContext ?: context
-        val result = repairLocalLicense(appContext, reason)
-        if (appContext != null && appContext.packageName == HostPackages.TARGET) {
-            handlePrimaryLicenseResult(result)
-        }
-    }
-
-    private fun repairLocalLicense(context: Context?, reason: String): LocalLicenseResult {
-        if (context == null || context.packageName != HostPackages.TARGET) {
-            return LocalLicenseResult.skipped(reason, null, "invalid_context")
-        }
-        return synchronized(localRepairLock) {
-            localRepairChecks.incrementAndGet()
-            val hiveFile = hiveFileFor(context)
-            val nowMs = System.currentTimeMillis()
-            if (nowMs - localLastRepairAt < LOCAL_REPAIR_MIN_INTERVAL_MS) {
-                return@synchronized LocalLicenseResult.skipped(
-                    reason = reason,
-                    path = hiveFile.absolutePath,
-                    cause = "rate_limited",
-                )
+    private fun repairLocalLicenseLocked(hiveFile: File, reason: String): LocalLicenseResult {
+        val skip = { cause: String, markStopped: Boolean ->
+            if (markStopped) {
+                hiveInspectionStopped = true
             }
-            runCatching {
-                val parent = hiveFile.parentFile
-                if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                    error("cannot create ${parent.absolutePath}")
-                }
-                val data = if (hiveFile.exists()) hiveFile.readBytes() else ByteArray(0)
-                val inspection = inspectHive(data)
-                if (inspection.completeForgedState && inspection.validPrefixLength == data.size) {
-                    val skipped = localRepairSkips.incrementAndGet()
-                    if (skipped == 1 || skipped % 20 == 0) {
-                        HookApi.i(
-                            "local license cache intact reason=$reason frames=${inspection.frameCount} " +
-                                "checks=${localRepairChecks.get()} writes=${localRepairWrites.get()} " +
-                                "path=${hiveFile.absolutePath}",
-                            TAG,
-                        )
-                    }
-                    return@runCatching LocalLicenseResult(
-                        status = LocalLicenseStatus.VALID,
-                        reason = reason,
-                        path = hiveFile.absolutePath,
-                        cause = "intact",
-                    )
-                }
+            logHiveSkipThrottled(cause, reason, markStopped)
+            LocalLicenseResult.skipped(reason, hiveFile.absolutePath, cause)
+        }
 
-                val base = data.copyOf(inspection.validPrefixLength)
-                val repaired = base + buildLocalLicenseFrames()
-                if (inspection.validPrefixLength == data.size && hiveFile.exists()) {
-                    FileOutputStream(hiveFile, true).use { out ->
-                        out.write(repaired, data.size, repaired.size - data.size)
-                        out.fd.sync()
-                    }
-                } else {
-                    val tempFile = File(hiveFile.parentFile, HIVE_TEMP_FILE_NAME)
-                    try {
-                        tempFile.writeBytes(repaired)
-                        if (hiveFile.exists() && !hiveFile.delete()) {
-                            error("cannot replace ${hiveFile.absolutePath}")
-                        }
-                        if (!tempFile.renameTo(hiveFile)) {
-                            error("cannot rename ${tempFile.absolutePath}")
-                        }
-                    } catch (throwable: Throwable) {
-                        runCatching {
-                            if (tempFile.isFile) {
-                                tempFile.delete()
-                            }
-                        }
-                        throw throwable
-                    }
-                }
+        if (hiveFile.exists() && hiveFile.length() > HiveCacheFile.MAX_FILE_SIZE) {
+            return skip("file_too_large", true)
+        }
+        val data = HiveCacheFile.readFileOrNull(hiveFile) ?: return skip("read_failed", false)
+        val inspection = HiveCacheFile.inspect(data, hiveCipher)
+        when (inspection.status) {
+            HiveCacheFile.Status.COMPLETE -> Unit
+            HiveCacheFile.Status.MISSING_OR_EMPTY -> Unit
+            else -> {
+                val permanent = inspection.status == HiveCacheFile.Status.FILE_TOO_LARGE
+                return skip("hive_${inspection.status.name.lowercase(Locale.US)}:${inspection.detail}", permanent)
+            }
+        }
+
+        if (inspection.targetStateComplete) {
+            localLicenseReady.set(true)
+            return LocalLicenseResult(
+                status = LocalLicenseStatus.VALID,
+                reason = reason,
+                path = hiveFile.absolutePath,
+                cause = "intact",
+            )
+        }
+
+        if (isHostHiveOpen(hiveFile)) {
+            // Never touch the file once the host box is open. Keep localLicenseReady from disk if known,
+            // otherwise let native/token paths keep working; disk state will be re-evaluated next cold start.
+            return skip("host_box_open", true)
+        }
+
+        val addedFrames = buildLocalLicenseFrames()
+        val outcome = HiveCacheFile.appendFramesIfSafe(
+            file = hiveFile,
+            expectedSize = data.size,
+            frames = addedFrames,
+            isBoxBusy = { isHostHiveOpen(hiveFile) },
+        )
+        return when (outcome) {
+            HiveCacheFile.WriteOutcome.WRITTEN -> {
                 val writes = localRepairWrites.incrementAndGet()
-                val repairedData = hiveFile.readBytes()
-                val repairedInspection = inspectHive(repairedData)
-                if (!repairedInspection.completeForgedState ||
-                    repairedInspection.validPrefixLength != repairedData.size
-                ) {
-                    HookApi.w(
-                        "local license repair verification pending #$writes reason=$reason " +
-                            "cause=${inspection.repairCause} postCause=${repairedInspection.repairCause} " +
-                            "path=${hiveFile.absolutePath}",
-                        TAG,
-                    )
-                    return@runCatching LocalLicenseResult(
-                        status = LocalLicenseStatus.PENDING_RETRY,
-                        reason = reason,
-                        path = hiveFile.absolutePath,
-                        cause = repairedInspection.repairCause,
-                    )
-                }
-                localLastRepairAt = nowMs
                 HookApi.i(
-                    "local license repaired #$writes reason=$reason cause=${inspection.repairCause} " +
-                        "frames=${inspection.frameCount} " +
-                        "trimmed=${data.size - inspection.validPrefixLength} addedBytes=${repaired.size - base.size} " +
-                        "path=${hiveFile.absolutePath}",
+                    "local license cache appended #$writes reason=$reason cause=${inspection.detail} " +
+                        "addedBytes=${addedFrames.size} baseBytes=${data.size} path=${hiveFile.absolutePath}",
                     TAG,
                 )
                 LocalLicenseResult(
                     status = LocalLicenseStatus.REPAIRED,
                     reason = reason,
                     path = hiveFile.absolutePath,
-                    cause = inspection.repairCause,
-                )
-            }.getOrElse { throwable ->
-                HookApi.e("local license repair failed reason=$reason", TAG, throwable)
-                LocalLicenseResult(
-                    status = LocalLicenseStatus.FAILED,
-                    reason = reason,
-                    path = hiveFile.absolutePath,
-                    cause = throwable.message ?: throwable.javaClass.name,
+                    cause = inspection.detail,
                 )
             }
+            HiveCacheFile.WriteOutcome.SKIPPED_HOST_BUSY -> skip("host_box_open_race", true)
+            HiveCacheFile.WriteOutcome.SKIPPED_FILE_CHANGED -> skip("file_changed_concurrently", false)
+            HiveCacheFile.WriteOutcome.SKIPPED_FILE_EXISTS -> skip("file_created_concurrently", false)
+            HiveCacheFile.WriteOutcome.FAILED_IO -> skip("append_io_failed", false)
         }
     }
 
-    private fun cleanupTempArtifacts(context: Context) {
-        runCatching {
-            val tempFile = File(File(context.filesDir, "databases"), HIVE_TEMP_FILE_NAME)
-            if (tempFile.isFile) {
-                tempFile.delete()
+    private fun logHiveSkipThrottled(cause: String, reason: String, stopped: Boolean) {
+        synchronized(lifecycleLock) {
+            if (lastLoggedHiveSkip == cause) {
+                lastHiveSkipLogCount += 1
+                if (lastHiveSkipLogCount < MAX_LOGGED_HIVE_SKIP_REPEAT && !stopped) {
+                    return
+                }
+            } else {
+                lastLoggedHiveSkip = cause
+                lastHiveSkipLogCount = 0
             }
-        }.onFailure { throwable ->
-            HookApi.w("temp artifact cleanup failed: ${throwable.message}", TAG)
+            HookApi.i(
+                "local license cache skipped reason=$reason cause=$cause stopped=$stopped",
+                TAG,
+            )
         }
     }
-
     private fun handlePrimaryLicenseResult(result: LocalLicenseResult) {
         when (result.status) {
             LocalLicenseStatus.VALID,
@@ -514,7 +499,6 @@ object NetworkLicenseOverrideFeature {
                 localLicenseReady.set(false)
                 refreshOrchestratorState("license.failed.${result.reason}")
             }
-            LocalLicenseStatus.PENDING_RETRY,
             LocalLicenseStatus.SKIPPED -> Unit
         }
     }
@@ -780,157 +764,23 @@ object NetworkLicenseOverrideFeature {
         val licenseJson =
             """{"email":"${json(HostAot.FORGE_EMAIL)}","licenseKey":"${json(HostAot.FORGE_LICENSE_KEY)}","valid":true,"orderId":"${json(HostAot.FORGE_ORDER_ID)}","activatedAt":$nowSeconds,"maxDevices":3,"deviceCount":1,"token":"$TOKEN","tokenReceivedAt":$nowSeconds}"""
         val frames = listOf(
-            buildHiveFrame("license", encodeHiveString(licenseJson)),
-            buildHiveFrame("license_key", encodeHiveString(HostAot.FORGE_LICENSE_KEY)),
-            buildHiveFrame("license.email", encodeHiveString(HostAot.FORGE_EMAIL)),
-            buildHiveFrame("license.lastCheckOkTime", encodeHiveInt(nowSeconds)),
-            buildHiveFrame("license.lastCheckFailedCount", encodeHiveInt(0L)),
-            buildHiveFrame("license.accessToken", encodeHiveString(TOKEN)),
+            buildEncryptedHiveFrame("license", HiveCacheFile.HiveCipher.encodeString(licenseJson)),
+            buildEncryptedHiveFrame("license_key", HiveCacheFile.HiveCipher.encodeString(HostAot.FORGE_LICENSE_KEY)),
+            buildEncryptedHiveFrame("license.email", HiveCacheFile.HiveCipher.encodeString(HostAot.FORGE_EMAIL)),
+            buildEncryptedHiveFrame("license.lastCheckOkTime", HiveCacheFile.HiveCipher.encodeInt(nowSeconds)),
+            buildEncryptedHiveFrame("license.lastCheckFailedCount", HiveCacheFile.HiveCipher.encodeInt(0L)),
+            buildEncryptedHiveFrame("license.accessToken", HiveCacheFile.HiveCipher.encodeString(TOKEN)),
         )
         return frames.fold(ByteArray(0)) { acc, frame -> acc + frame }
     }
 
-    private fun inspectHive(data: ByteArray): HiveInspection {
-        var offset = 0
-        var frameCount = 0
-        var latestLicenseSeen = false
-        var latestLicenseLooksValid = false
-        var latestLicenseDeleted = false
-        var latestLicenseKeyLooksValid = false
-        var latestEmailLooksValid = false
-        var latestOkTimeLooksValid = false
-        var latestFailedCountLooksValid = false
-        var latestAccessTokenLooksValid = false
-        while (offset + 8 <= data.size) {
-            val length = readLeInt(data, offset)
-            if (length < 8 || offset + length > data.size) {
-                break
-            }
-            val frameWithoutCrc = data.copyOfRange(offset, offset + length - 4)
-            val storedCrc = readLeInt(data, offset + length - 4)
-            val computedCrc = hiveCrc32(frameWithoutCrc, HIVE_KEY_CRC)
-            if (storedCrc != computedCrc) {
-                break
-            }
-            val keyInfo = readHiveKeyInfo(data, offset, length) ?: break
-            val valueEnd = offset + length - 4
-            val deleted = keyInfo.valueOffset == valueEnd
-            when (keyInfo.key) {
-                "license" -> {
-                    latestLicenseSeen = true
-                    latestLicenseDeleted = deleted
-                    latestLicenseLooksValid = false
-                    if (!deleted) {
-                        runCatching {
-                            val value = decodeHiveStringValue(
-                                decryptHiveValue(data.copyOfRange(keyInfo.valueOffset, valueEnd)),
-                            )
-                            latestLicenseLooksValid =
-                                value.contains(""""valid":true""") &&
-                                value.contains(""""licenseKey":"${HostAot.FORGE_LICENSE_KEY}"""") &&
-                                value.contains(""""token":"$TOKEN"""") &&
-                                value.contains(""""tokenReceivedAt":""")
-                        }.onFailure {
-                            latestLicenseLooksValid = false
-                        }
-                    }
-                }
-                "license_key" -> {
-                    latestLicenseKeyLooksValid = !deleted && readEncryptedStringOrNull(
-                        data,
-                        keyInfo.valueOffset,
-                        valueEnd,
-                    ) == HostAot.FORGE_LICENSE_KEY
-                }
-                "license.email" -> {
-                    latestEmailLooksValid = !deleted && readEncryptedStringOrNull(
-                        data,
-                        keyInfo.valueOffset,
-                        valueEnd,
-                    ) == HostAot.FORGE_EMAIL
-                }
-                "license.lastCheckFailedCount" -> {
-                    latestFailedCountLooksValid = !deleted && readEncryptedIntOrNull(
-                        data,
-                        keyInfo.valueOffset,
-                        valueEnd,
-                    ) == 0L
-                }
-                "license.lastCheckOkTime" -> {
-                    latestOkTimeLooksValid = !deleted && readEncryptedIntOrNull(
-                        data,
-                        keyInfo.valueOffset,
-                        valueEnd,
-                    ) != null
-                }
-                "license.accessToken" -> {
-                    latestAccessTokenLooksValid = !deleted && readEncryptedStringOrNull(
-                        data,
-                        keyInfo.valueOffset,
-                        valueEnd,
-                    ) == TOKEN
-                }
-            }
-            offset += length
-            frameCount += 1
-        }
-        return HiveInspection(
-            validPrefixLength = offset,
-            frameCount = frameCount,
-            latestLicenseSeen = latestLicenseSeen,
-            latestLicenseLooksValid = latestLicenseLooksValid,
-            latestLicenseDeleted = latestLicenseDeleted,
-            latestLicenseKeyLooksValid = latestLicenseKeyLooksValid,
-            latestEmailLooksValid = latestEmailLooksValid,
-            latestOkTimeLooksValid = latestOkTimeLooksValid,
-            latestFailedCountLooksValid = latestFailedCountLooksValid,
-            latestAccessTokenLooksValid = latestAccessTokenLooksValid,
-        )
-    }
-
-    private fun readEncryptedStringOrNull(data: ByteArray, valueOffset: Int, valueEnd: Int): String? {
-        if (valueOffset >= valueEnd) {
-            return null
-        }
-        return runCatching {
-            decodeHiveStringValue(decryptHiveValue(data.copyOfRange(valueOffset, valueEnd)))
-        }.getOrNull()
-    }
-
-    private fun readEncryptedIntOrNull(data: ByteArray, valueOffset: Int, valueEnd: Int): Long? {
-        if (valueOffset >= valueEnd) {
-            return null
-        }
-        return runCatching {
-            decodeHiveIntValue(decryptHiveValue(data.copyOfRange(valueOffset, valueEnd)))
-        }.getOrNull()
-    }
-
-    private fun buildHiveFrame(keyName: String, typedPlaintext: ByteArray): ByteArray {
-        val encryptedValue = encryptHiveValue(typedPlaintext)
-        val body = encodeHiveKey(keyName) + encryptedValue
-        val frameLength = 4 + body.size + 4
-        val frameWithoutCrc = writeLeInt(frameLength) + body
-        val crc = hiveCrc32(frameWithoutCrc, HIVE_KEY_CRC)
-        return frameWithoutCrc + writeLeInt(crc)
-    }
-
-    private fun encryptHiveValue(typedPlaintext: ByteArray): ByteArray {
+    private fun buildEncryptedHiveFrame(keyName: String, typedPlaintext: ByteArray): ByteArray {
         val iv = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(HIVE_KEY, "AES"), IvParameterSpec(iv))
-        return iv + cipher.doFinal(typedPlaintext)
+        val encryptedValue = iv + cipher.doFinal(typedPlaintext)
+        return HiveCacheFile.buildFrame(keyName, encryptedValue, hiveCipher.keyCrc)
     }
-
-    private fun decryptHiveValue(encryptedValue: ByteArray): ByteArray {
-        require(encryptedValue.size >= 32)
-        val iv = encryptedValue.copyOfRange(0, 16)
-        val encrypted = encryptedValue.copyOfRange(16, encryptedValue.size)
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(HIVE_KEY, "AES"), IvParameterSpec(iv))
-        return cipher.doFinal(encrypted)
-    }
-
     private fun targetUrlForConnection(connection: Any): String? {
         targetConnections[connection]?.let { return it }
         val url = (connection as? URLConnection)?.url
@@ -1009,104 +859,6 @@ object NetworkLicenseOverrideFeature {
         }
     }
 
-    private fun encodeHiveKey(value: String): ByteArray {
-        val raw = value.toByteArray(StandardCharsets.UTF_8)
-        require(raw.size <= 0xFF)
-        return byteArrayOf(HIVE_KEY_STRING_TYPE.toByte(), raw.size.toByte()) + raw
-    }
-
-    private fun encodeHiveString(value: String): ByteArray {
-        val raw = value.toByteArray(StandardCharsets.UTF_8)
-        return byteArrayOf(HIVE_STRING_TYPE.toByte()) + writeLeInt(raw.size) + raw
-    }
-
-    private fun encodeHiveInt(value: Long): ByteArray {
-        val out = ByteArray(1 + 8)
-        out[0] = HIVE_INT_TYPE.toByte()
-        ByteBuffer.wrap(out, 1, 8).order(ByteOrder.LITTLE_ENDIAN).putDouble(value.toDouble())
-        return out
-    }
-
-    private fun decodeHiveStringValue(typedPlaintext: ByteArray): String {
-        require(typedPlaintext.size >= 5 && typedPlaintext[0].toInt() == HIVE_STRING_TYPE)
-        val length = readLeInt(typedPlaintext, 1)
-        require(typedPlaintext.size >= 5 + length)
-        return typedPlaintext.copyOfRange(5, 5 + length).toString(StandardCharsets.UTF_8)
-    }
-
-    private fun decodeHiveIntValue(typedPlaintext: ByteArray): Long {
-        require(typedPlaintext.size >= 9 && typedPlaintext[0].toInt() == HIVE_INT_TYPE)
-        return ByteBuffer.wrap(typedPlaintext, 1, 8)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .double
-            .toLong()
-    }
-
-    private fun readHiveKeyInfo(data: ByteArray, frameOffset: Int, frameLength: Int): HiveKeyInfo? {
-        var offset = frameOffset + 4
-        val frameValueEnd = frameOffset + frameLength - 4
-        if (offset >= frameValueEnd) {
-            return null
-        }
-        val keyType = data[offset].toInt() and 0xFF
-        offset += 1
-        return when (keyType) {
-            0 -> {
-                if (offset + 4 > frameValueEnd) return null
-                HiveKeyInfo(readLeInt(data, offset).toString(), offset + 4)
-            }
-            HIVE_KEY_STRING_TYPE -> {
-                if (offset >= frameValueEnd) return null
-                val keyLength = data[offset].toInt() and 0xFF
-                offset += 1
-                if (offset + keyLength > frameValueEnd) return null
-                HiveKeyInfo(
-                    key = data.copyOfRange(offset, offset + keyLength).toString(StandardCharsets.UTF_8),
-                    valueOffset = offset + keyLength,
-                )
-            }
-            else -> null
-        }
-    }
-
-    private fun readLeInt(data: ByteArray, offset: Int): Int {
-        return (data[offset].toInt() and 0xFF) or
-            ((data[offset + 1].toInt() and 0xFF) shl 8) or
-            ((data[offset + 2].toInt() and 0xFF) shl 16) or
-            ((data[offset + 3].toInt() and 0xFF) shl 24)
-    }
-
-    private fun writeLeInt(value: Int): ByteArray {
-        return byteArrayOf(
-            (value and 0xFF).toByte(),
-            ((value ushr 8) and 0xFF).toByte(),
-            ((value ushr 16) and 0xFF).toByte(),
-            ((value ushr 24) and 0xFF).toByte(),
-        )
-    }
-
-    private fun hiveCrc32(data: ByteArray, initialCrc: Int): Int {
-        var crc = initialCrc xor -0x1
-        data.forEach { byte ->
-            crc = CRC32_TABLE[(crc xor (byte.toInt() and 0xFF)) and 0xFF] xor (crc ushr 8)
-        }
-        return crc xor -0x1
-    }
-
-    private fun buildCrc32Table(): IntArray {
-        return IntArray(256) { seed ->
-            var crc = seed
-            repeat(8) {
-                crc = if ((crc and 1) != 0) {
-                    -0x12477ce0 xor (crc ushr 1)
-                } else {
-                    crc ushr 1
-                }
-            }
-            crc
-        }
-    }
-
     private fun hex(value: String): ByteArray {
         require(value.length % 2 == 0)
         return ByteArray(value.length / 2) { index ->
@@ -1124,7 +876,6 @@ object NetworkLicenseOverrideFeature {
     private enum class LocalLicenseStatus {
         VALID,
         REPAIRED,
-        PENDING_RETRY,
         FAILED,
         SKIPPED,
     }
@@ -1146,50 +897,6 @@ object NetworkLicenseOverrideFeature {
             }
         }
     }
-
-    private data class HiveInspection(
-        val validPrefixLength: Int,
-        val frameCount: Int,
-        val latestLicenseSeen: Boolean,
-        val latestLicenseLooksValid: Boolean,
-        val latestLicenseDeleted: Boolean,
-        val latestLicenseKeyLooksValid: Boolean,
-        val latestEmailLooksValid: Boolean,
-        val latestOkTimeLooksValid: Boolean,
-        val latestFailedCountLooksValid: Boolean,
-        val latestAccessTokenLooksValid: Boolean,
-    ) {
-        val completeForgedState: Boolean
-            get() =
-                latestLicenseLooksValid &&
-                    latestLicenseKeyLooksValid &&
-                    latestEmailLooksValid &&
-                    latestOkTimeLooksValid &&
-                    latestFailedCountLooksValid &&
-                    latestAccessTokenLooksValid
-
-        val repairCause: String
-            get() = buildList {
-                if (!latestLicenseSeen) {
-                    add("license_missing")
-                } else if (latestLicenseDeleted) {
-                    add("license_deleted")
-                } else if (!latestLicenseLooksValid) {
-                    add("license_invalid")
-                }
-                if (!latestLicenseKeyLooksValid) add("license_key")
-                if (!latestEmailLooksValid) add("license.email")
-                if (!latestOkTimeLooksValid) add("lastCheckOkTime")
-                if (!latestFailedCountLooksValid) add("lastCheckFailedCount")
-                if (!latestAccessTokenLooksValid) add("accessToken")
-                if (validPrefixLength == 0 && frameCount == 0) add("empty_or_unreadable")
-            }.joinToString("+").ifBlank { "unknown" }
-    }
-
-    private data class HiveKeyInfo(
-        val key: String,
-        val valueOffset: Int,
-    )
 
     private class RecordingOutputStream(private val connection: Any) : OutputStream() {
         private val buffer = requestBodies.getOrPut(connection) { ByteArrayOutputStream() }

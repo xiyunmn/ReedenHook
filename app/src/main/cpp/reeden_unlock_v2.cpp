@@ -72,6 +72,17 @@ struct LicenseStatusBypassSite {
     size_t return_count;
 };
 
+struct LicenseEntitlementGateSite {
+    uint32_t *entry;
+    uintptr_t rva;
+};
+
+struct IntegrityGateBypassSite {
+    uint32_t *branch;
+    uint32_t *target;
+    uintptr_t rva;
+};
+
 struct PremiumStateReadSite {
     uint32_t *load;
     uint32_t static_field_offset;
@@ -103,6 +114,8 @@ std::atomic<bool> g_license_status_bypass_installed{false};
 std::atomic<bool> g_recovery_required{false};
 uintptr_t g_license_status_rva = 0;
 uintptr_t g_license_status_target_rva = 0;
+uintptr_t g_license_gate_rva = 0;
+size_t g_integrity_gate_patch_count = 0;
 
 bool is_license_host(const char *node) {
     if (node == nullptr) {
@@ -511,6 +524,12 @@ bool is_ldr_x0_x0_imm(uint32_t insn) {
     return ((insn >> 22) & 0x3FFu) == 0x3E5u && (insn & 0x3FFu) == 0u;
 }
 
+bool is_ldr_x1_x1_imm(uint32_t insn) {
+    // LDR x1, [x1, #imm]
+    return ((insn >> 22) & 0x3FFu) == 0x3E5u &&
+        (insn & 0x3FFu) == ((1u << 5) | 1u);
+}
+
 bool is_ldr_x0_pp_imm(uint32_t insn) {
     // LDR x0, [x27, #imm]
     return ((insn >> 22) & 0x3FFu) == 0x3E5u && (insn & 0x3FFu) == (27u << 5);
@@ -605,6 +624,131 @@ std::vector<LicenseStatusBypassSite> scan_license_status_sites(const ImageInfo &
             }
         }
     }
+    return sites;
+}
+
+std::vector<LicenseEntitlementGateSite> scan_license_entitlement_gates(const ImageInfo &image) {
+    std::vector<LicenseEntitlementGateSite> sites;
+    for (const ExecutableSegment &segment : image.executable_segments) {
+        const size_t total_insns = segment.size / sizeof(uint32_t);
+        if (total_insns < 32) {
+            continue;
+        }
+        auto *words = reinterpret_cast<uint32_t *>(segment.start);
+        for (size_t i = 1; i + 5 <= total_insns; ++i) {
+            if (!is_bl(words[i - 1]) ||
+                words[i] != 0xD27C0001u ||        // eor x1, x0, #0x10
+                words[i + 1] != 0xAA0103E0u ||    // mov x0, x1
+                !is_dart_ret_epilogue(&words[i + 2])) {
+                continue;
+            }
+            size_t entry = 0;
+            bool found_entry = false;
+            const size_t scan_begin = (i > 32) ? (i - 32) : 0;
+            for (size_t j = i; j > scan_begin; --j) {
+                const size_t candidate = j - 1;
+                if (words[candidate] == 0xA9BF79FDu &&
+                    candidate + 1 < total_insns &&
+                    words[candidate + 1] == 0xAA0F03FDu) {
+                    entry = candidate;
+                    found_entry = true;
+                    break;
+                }
+            }
+            if (!found_entry) {
+                continue;
+            }
+            bool saw_license_false = false;
+            bool saw_field_table = false;
+            bool saw_blocked_flag = false;
+            bool saw_blocked_false = false;
+            bool saw_false_return = false;
+            for (size_t j = entry; j < i; ++j) {
+                if (!saw_license_false && words[j] == 0x37200080u) {
+                    saw_license_false = true;
+                } else if (saw_license_false && !saw_field_table &&
+                    words[j] == 0xF9403F40u) {
+                    saw_field_table = true;
+                } else if (saw_field_table && !saw_blocked_flag &&
+                    is_ldr_x0_x0_imm(words[j])) {
+                    saw_blocked_flag = true;
+                } else if (saw_blocked_flag && !saw_blocked_false &&
+                    words[j] == 0x372000A0u) {
+                    saw_blocked_false = true;
+                } else if (saw_blocked_false && !saw_false_return &&
+                    words[j] == 0x9100C2C0u) {
+                    saw_false_return = true;
+                }
+            }
+            if (!saw_false_return) {
+                continue;
+            }
+            const uintptr_t base_addr = reinterpret_cast<uintptr_t>(image.base);
+            sites.push_back(LicenseEntitlementGateSite{
+                &words[entry],
+                reinterpret_cast<uintptr_t>(&words[entry]) - base_addr,
+            });
+        }
+    }
+    return sites;
+}
+
+std::vector<IntegrityGateBypassSite> scan_integrity_gate_bypass_sites(const ImageInfo &image) {
+    std::vector<IntegrityGateBypassSite> sites;
+    for (const ExecutableSegment &segment : image.executable_segments) {
+        const size_t total_insns = segment.size / sizeof(uint32_t);
+        if (total_insns < 16) {
+            continue;
+        }
+        auto *words = reinterpret_cast<uint32_t *>(segment.start);
+        for (size_t i = 0; i + 16 <= total_insns; ++i) {
+            if (words[i] != 0xF9403F41u ||        // ldr x1, [x26, #0x78]
+                !is_ldr_x1_x1_imm(words[i + 1]) ||
+                words[i + 2] != 0x372000A1u ||    // tbnz w1, #4
+                words[i + 3] != 0xF9403F41u ||    // ldr x1, [x26, #0x78]
+                !is_ldr_x1_x1_imm(words[i + 4]) ||
+                words[i + 5] != 0xAA0103E0u) {    // mov x0, x1
+                continue;
+            }
+            for (size_t j = i + 6; j + 2 <= total_insns && j < i + 14; ++j) {
+                if (words[j] != 0x6B16001Fu ||    // cmp w0, NULL
+                    (words[j + 1] & 0xFF00001Fu) != 0x54000000u) { // b.eq
+                    continue;
+                }
+                int32_t imm19 = static_cast<int32_t>((words[j + 1] >> 5) & 0x7FFFFu);
+                if ((imm19 & 0x40000) != 0) {
+                    imm19 |= ~0x7FFFF;
+                }
+                const int64_t delta_insns = static_cast<int64_t>(imm19);
+                uint32_t *branch = &words[j + 1];
+                uint32_t *target = branch + 1 + delta_insns;
+                if (target < words || target >= words + total_insns) {
+                    break;
+                }
+                const uintptr_t base_addr = reinterpret_cast<uintptr_t>(image.base);
+                sites.push_back(IntegrityGateBypassSite{
+                    branch,
+                    target,
+                    reinterpret_cast<uintptr_t>(branch) - base_addr,
+                });
+                break;
+            }
+        }
+    }
+    std::sort(
+        sites.begin(),
+        sites.end(),
+        [](const IntegrityGateBypassSite &left, const IntegrityGateBypassSite &right) {
+            return left.branch < right.branch;
+        });
+    sites.erase(
+        std::unique(
+            sites.begin(),
+            sites.end(),
+            [](const IntegrityGateBypassSite &left, const IntegrityGateBypassSite &right) {
+                return left.branch == right.branch;
+            }),
+        sites.end());
     return sites;
 }
 
@@ -930,6 +1074,21 @@ int install_libapp_patches_locked() {
         LOGE("license status bypass scan failed matches=%zu (fail-closed)", sites.size());
         return sites.empty() ? -2 : -3;
     }
+    const std::vector<LicenseEntitlementGateSite> gates = scan_license_entitlement_gates(image);
+    if (gates.size() != 1) {
+        LOGE("license entitlement gate scan failed matches=%zu (fail-closed)", gates.size());
+        return gates.empty() ? -14 : -15;
+    }
+    const LicenseEntitlementGateSite &gate = gates.front();
+    if (gate.entry[0] == 0x910082C0u && gate.entry[1] == 0xD65F03C0u) {
+        LOGE("license entitlement gate already modified by unknown source; refusing ownership");
+        return -16;
+    }
+    const std::vector<IntegrityGateBypassSite> integrity_sites =
+        scan_integrity_gate_bypass_sites(image);
+    if (integrity_sites.empty()) {
+        LOGW("integrity gate bypass scan matches=0 (skipped)");
+    }
     const LicenseStatusBypassSite &site = sites.front();
     uint32_t branch_patched = 0;
     if (!encode_unconditional_b(site.branch, site.valid_return, &branch_patched)) {
@@ -953,12 +1112,24 @@ int install_libapp_patches_locked() {
     }
 
     std::vector<RestoreUnit> batch;
-    batch.reserve(loads.size() + 1);
+    batch.reserve(loads.size() + integrity_sites.size() + 2);
     for (uint32_t *load : loads) {
         const uint32_t patched_word = 0x52800400u | (*load & 0x1Fu);
         batch.push_back(RestoreUnit{load, {patched_word, 0}, 1});
     }
+    for (const IntegrityGateBypassSite &integrity_site : integrity_sites) {
+        uint32_t patched_branch = 0;
+        if (!encode_unconditional_b(
+                integrity_site.branch,
+                integrity_site.target,
+                &patched_branch)) {
+            LOGE("integrity gate bypass branch out of range");
+            return -17;
+        }
+        batch.push_back(RestoreUnit{integrity_site.branch, {patched_branch, 0}, 1});
+    }
     batch.push_back(RestoreUnit{site.branch, {branch_patched, 0}, 1});
+    batch.push_back(RestoreUnit{gate.entry, {0x910082C0u, 0xD65F03C0u}, 2});
 
     const int rc = commit_units_locked(std::move(batch), -7);
     if (rc != 0) {
@@ -968,14 +1139,19 @@ int install_libapp_patches_locked() {
     g_libapp_size = image.image_size;
     g_license_status_rva = site.rva;
     g_license_status_target_rva = site.target_rva;
+    g_license_gate_rva = gate.rva;
+    g_integrity_gate_patch_count = integrity_sites.size();
     g_license_status_bypass_installed.store(true);
     LOGI(
-        "libapp bypass installed branch=0x%zx->0x%zx field=0x%x reads=%zu second=%zu total_committed=%zu icu=%d",
+        "libapp bypass installed branch=0x%zx->0x%zx field=0x%x reads=%zu second=%zu "
+        "gate=0x%zx integrity=%zu total_committed=%zu icu=%d",
         static_cast<size_t>(site.rva),
         static_cast<size_t>(site.target_rva),
         best_offset,
         best_count,
         second_count,
+        static_cast<size_t>(gate.rva),
+        integrity_sites.size(),
         g_restore_units.size(),
         g_icu_rtq_neutralized.load() ? 1 : 0);
     return 0;
@@ -991,6 +1167,8 @@ void do_uninstall_locked() {
         g_recovery_required.store(false);
         g_license_status_rva = 0;
         g_license_status_target_rva = 0;
+        g_license_gate_rva = 0;
+        g_integrity_gate_patch_count = 0;
         LOGI("uninstall completed; all native instructions restored");
     } else {
         g_recovery_required.store(true);
@@ -999,12 +1177,12 @@ void do_uninstall_locked() {
 }
 
 std::string premium_status_locked() {
-    char buf[320];
+    char buf[360];
     snprintf(
         buf,
         sizeof(buf),
         "mode=%s bypass_installed=%d icu_neutralized=%d recovery_required=%d pending_restore=%zu "
-        "base=%p site=0x%zx->0x%zx",
+        "base=%p site=0x%zx->0x%zx gate=0x%zx integrity=%zu",
         kMode,
         g_license_status_bypass_installed.load() ? 1 : 0,
         g_icu_rtq_neutralized.load() ? 1 : 0,
@@ -1012,7 +1190,9 @@ std::string premium_status_locked() {
         g_restore_units.size(),
         g_libapp_base,
         static_cast<size_t>(g_license_status_rva),
-        static_cast<size_t>(g_license_status_target_rva));
+        static_cast<size_t>(g_license_status_target_rva),
+        static_cast<size_t>(g_license_gate_rva),
+        g_integrity_gate_patch_count);
     return std::string(buf);
 }
 
@@ -1121,6 +1301,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
     if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
         return JNI_ERR;
     }
-    LOGI("JNI_OnLoad reeden_unlock v0.7.2 (Reeden >= 2.1.1-beta)");
+    LOGI("JNI_OnLoad reeden_unlock v0.7.3 (Reeden >= 2.1.1-beta)");
     return JNI_VERSION_1_6;
 }

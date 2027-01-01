@@ -132,15 +132,15 @@ object NetworkLicenseOverrideFeature {
         )
         integrityOverrideReady.set(RuntimeIntegrityOverrideFeature.install(module, classLoader, apkPaths))
         installFlutterLoadHook(module, classLoader)
-        startNativeNetworkGuard("feature.install")
-        installLocalLicenseRepairHooks(module)
-        installUrlHooks(module)
-        installConnectionHooks(module, classLoader)
         if (integrityOverrideReady.get()) {
             installTokenStatusBypassAsync(findNativeLibraryPath(classLoader, HostAot.LIB_FLUTTER_ICU_NAME))
         } else {
             HookApi.w("Skipping native code patches because Java runtime integrity target was not uniquely resolved", TAG)
         }
+        startNativeNetworkGuard("feature.install")
+        installLocalLicenseRepairHooks(module)
+        installUrlHooks(module)
+        installConnectionHooks(module, classLoader)
     }
 
     private fun findNativeLibraryPath(classLoader: ClassLoader, name: String): String? {
@@ -189,7 +189,20 @@ object NetworkLicenseOverrideFeature {
         }
         Thread(
             {
-                val delays = longArrayOf(0L, 40L, 60L, 100L, 150L, 250L, 500L, 1_000L, 2_000L, 4_000L, 8_000L)
+                val delays = longArrayOf(
+                    0L,
+                    10L,
+                    20L,
+                    40L,
+                    80L,
+                    160L,
+                    320L,
+                    640L,
+                    1_000L,
+                    2_000L,
+                    4_000L,
+                    8_000L,
+                )
                 delays.forEachIndexed { index, delayMs ->
                     if (delayMs > 0L && latch.await(delayMs, TimeUnit.MILLISECONDS)) {
                         return@Thread
@@ -211,7 +224,10 @@ object NetworkLicenseOverrideFeature {
                             )
                             refreshOrchestratorState("tokenBypass.attempt.$index")
                             shouldContinue = false
-                        } else if (rc == -10 || rc == -2 || rc == -3 || rc == -12 || rc == -20) {
+                        } else if (rc == -10 || rc == -2 || rc == -3 || rc == -6 ||
+                            rc == -12 || rc == -14 || rc == -15 || rc == -16 ||
+                            rc == -17 || rc == -20
+                        ) {
                             HookApi.w("license status bypass aborted (fail-closed) code=$rc; reverting partial native state", TAG)
                             NativePremiumUnlock.uninstall()
                             shouldContinue = false
